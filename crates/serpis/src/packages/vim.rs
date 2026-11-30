@@ -621,7 +621,7 @@ fn apply_operator(ed: &mut Editor, vm: &mut Vim, op: char, a: Pos, b: Pos, kind:
                     let last = s.line_count().saturating_sub(1);
                     let end = if b.line < last { Pos::new(b.line + 1, 0) } else { motion::line_end(s, b.line) };
                     // Deleting the last line also removes the newline before it.
-                    let start = if b.line >= last && a.line > 0 && matches!(op, 'd') { motion::line_end(s, a.line - 1) } else { Pos::new(a.line, 0) };
+                    let start = if b.line >= last && a.line > 0 && matches!(op, 'd') { motion::line_end(s, a.line - 1) } else { Pos::new(a.line, s.text_start(a.line)) };
                     (start, end, true)
                 }
                 Kind::Inclusive => (a, motion::next_pos(s, b).unwrap_or(Pos::new(b.line, b.col + 1)), false),
@@ -669,7 +669,7 @@ fn apply_operator(ed: &mut Editor, vm: &mut Vim, op: char, a: Pos, b: Pos, kind:
             } else if linewise {
                 ed.with_surface(|s, _| {
                     let l = start.line.min(s.line_count().saturating_sub(1));
-                    let p = motion::line_first_nonblank(s, if start.col > 0 { (l + 1).min(s.line_count() - 1) } else { l });
+                    let p = motion::line_first_nonblank(s, if start.line < a.line.min(b.line) { (l + 1).min(s.line_count() - 1) } else { l });
                     s.set_cursor(p);
                 });
             }
@@ -722,7 +722,14 @@ fn apply_operator(ed: &mut Editor, vm: &mut Vim, op: char, a: Pos, b: Pos, kind:
 fn paste(ed: &mut Editor, vm: &Vim, after: bool, count: usize) -> bool {
     let Some(text) = ed.clipboard_text() else { return false };
     let id = ed.current_buffer();
-    if ed.meta(id).is_some_and(|m| m.major == "terminal") {
+    let linewise = vm.yank_linewise || text.ends_with('\n');
+    let multiline = ed
+        .with_surface(|s, _| {
+            let l = s.cursor().line;
+            s.editable_at(Pos::new(l + 1, 0)) || (l > 0 && s.line_len(l - 1) > 0 && s.editable_at(Pos::new(l - 1, 0)))
+        })
+        .unwrap_or(false);
+    if ed.meta(id).is_some_and(|m| m.major == "terminal") && !(linewise && multiline) {
         // On the input line, paste at the cursor; elsewhere, at the program's cursor.
         let body = text.trim_end_matches('\n').repeat(count);
         let done = ed.with_surface(|s, _| {
@@ -740,7 +747,6 @@ fn paste(ed: &mut Editor, vm: &Vim, after: bool, count: usize) -> bool {
         }
         return done == Some(true);
     }
-    let linewise = vm.yank_linewise || text.ends_with('\n');
     ed.with_surface(|s, _| {
         let c = s.cursor();
         if !s.editable_at(c) {

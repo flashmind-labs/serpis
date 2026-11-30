@@ -666,15 +666,27 @@ impl TerminalBuffer {
     }
 
     fn wait_echo(&mut self, from: Pos) {
-        let deadline = Instant::now() + ECHO_TIMEOUT;
         if self.wait_until(ECHO_TIMEOUT, |t| t.term_cursor() != from) {
-            while Instant::now() < deadline {
-                let seen = self.output_gen;
-                if !self.wait_until(Duration::from_millis(5), |t| t.output_gen != seen) {
-                    break;
-                }
+            self.settle();
+        }
+    }
+
+    fn settle(&mut self) {
+        let deadline = Instant::now() + ECHO_TIMEOUT;
+        while Instant::now() < deadline {
+            let seen = self.output_gen;
+            if !self.wait_until(Duration::from_millis(5), |t| t.output_gen != seen) {
+                break;
             }
         }
+    }
+
+    fn line_start(&self, p: Pos) -> Pos {
+        let mut y = p.line;
+        while y > 0 && self.row_wraps(y).0 {
+            y -= 1;
+        }
+        Pos::new(y, 0)
     }
 
     fn send_key(&mut self, name: &str, times: usize) {
@@ -735,9 +747,12 @@ impl TerminalBuffer {
             }
             first -= 1;
         }
-        let mut last = cur;
-        while last + 1 < total.min(cur + MAX_INPUT_ROWS) && kind(last + 1) == RowSemanticPrompt::Continuation && !prompt_cell(last + 1) {
-            last += 1;
+        let (mut last, mut y) = (cur, cur);
+        while y + 1 < total.min(cur + MAX_INPUT_ROWS) && kind(y + 1) == RowSemanticPrompt::Continuation && !prompt_cell(y + 1) {
+            y += 1;
+            if self.line_len(y) > 0 {
+                last = y;
+            }
         }
         Some((first, last))
     }
@@ -895,9 +910,18 @@ impl TerminalBuffer {
         cells
     }
 
+    fn text_cells(&self, inp: &Input) -> (Vec<(Pos, String)>, Pos) {
+        let mut cells = self.input_cells(inp);
+        let mut end = inp.end;
+        while cells.last().is_some_and(|(_, g)| g == "\n") {
+            end = cells.pop().map_or(end, |c| c.0);
+        }
+        (cells, end)
+    }
+
     fn input_text(&self) -> Option<Vec<String>> {
         let inp = self.input()?;
-        Some(self.input_cells(&inp).into_iter().map(|(_, g)| g).collect())
+        Some(self.text_cells(&inp).0.into_iter().map(|(_, g)| g).collect())
     }
 
     /// Note an edit of ours that turned the input from `before` into what it is now.
@@ -925,13 +949,13 @@ impl TerminalBuffer {
     /// and suffix, and leave the copy cursor where the change starts. False when the input isn't `from`.
     fn retype_input(&mut self, from: &[String], to: &[String]) -> bool {
         let Some(inp) = self.input() else { return false };
-        let cells = self.input_cells(&inp);
+        let (cells, end) = self.text_cells(&inp);
         if cells.iter().map(|(_, g)| g).ne(from.iter()) {
             return false;
         }
         let pre = from.iter().zip(to).take_while(|(a, b)| a == b).count();
         let suf = from[pre..].iter().rev().zip(to[pre..].iter().rev()).take_while(|(a, b)| a == b).count();
-        let at = |i: usize| cells.get(i).map_or(inp.end, |c| c.0);
+        let at = |i: usize| cells.get(i).map_or(end, |c| c.0);
         let (a, b) = (at(pre), at(from.len() - suf));
         if a < b {
             self.raw_delete(a, b);
@@ -1603,11 +1627,21 @@ impl TextSurface for TerminalBuffer {
         self.term.total_rows().unwrap_or(0).max(1)
     }
     fn line(&self, i: usize) -> String {
-        let mut rows = self.row_cache.borrow_mut();
-        match rows.get_mut(i) {
-            Some(r) => r.get_or_insert_with(|| self.row_text(i).trim_end().to_string()).clone(),
-            None => self.row_text(i).trim_end().to_string(),
+        let mut l = {
+            let mut rows = self.row_cache.borrow_mut();
+            match rows.get_mut(i) {
+                Some(r) => r.get_or_insert_with(|| self.row_text(i).trim_end().to_string()).clone(),
+                None => self.row_text(i).trim_end().to_string(),
+            }
+        };
+        let cur = self.term_cursor();
+        if i == cur.line && !self.exited {
+            let n = char_len(&l);
+            if n < cur.col {
+                l.extend(std::iter::repeat_n(' ', cur.col - n));
+            }
         }
+        l
     }
     fn cursor(&self) -> Pos {
         if self.copy_mode { self.cursor } else { self.term_cursor() }
@@ -1743,7 +1777,10 @@ impl TerminalBuffer {
         let Some(inp) = self.input() else { return };
         let cells = self.input_cells(&inp);
         let n = cells.iter().filter(|(p, _)| (a..b).contains(p)).count();
-        let rest: Vec<String> = cells.into_iter().filter(|(p, _)| !(a..b).contains(p)).map(|(_, g)| g).collect();
+        let mut rest: Vec<String> = cells.into_iter().filter(|(p, _)| !(a..b).contains(p)).map(|(_, g)| g).collect();
+        while rest.last().is_some_and(|g| g == "\n") {
+            rest.pop();
+        }
         if self.drive_to(a) {
             self.send_key("delete", n);
             self.wait_until(ECHO_TIMEOUT, |t| t.input_text().as_ref() == Some(&rest));
@@ -1756,26 +1793,36 @@ impl TerminalBuffer {
         let text = if a < b { self.text_range(a, b) } else { String::new() };
         if a < b && self.drive_to(b) {
             // Backspace from the end, stopping on the echoed cursor rather than a key count:
-            // one backspace may remove a whole grapheme.
+            // one backspace may remove a whole grapheme. A line at a time: zsh's vi keymap
+            // won't backspace over a newline, which is then deleted forward.
             loop {
                 let cur = self.term_cursor();
                 if cur <= a {
                     break;
                 }
-                let (n, ascii) = self.cell_distance(a, cur);
-                self.send_key("backspace", if ascii { n } else { 1 });
-                if ascii {
-                    self.wait_until(ECHO_TIMEOUT, |t| t.term_cursor() <= a);
+                let line_start = self.line_start(cur).max(a);
+                if line_start < cur {
+                    let (n, ascii) = self.cell_distance(line_start, cur);
+                    self.send_key("backspace", if ascii { n } else { 1 });
+                    if ascii {
+                        self.wait_until(ECHO_TIMEOUT, |t| t.term_cursor() <= line_start);
+                    } else {
+                        self.wait_echo(cur);
+                    }
                 } else {
-                    self.wait_echo(cur);
+                    let seen = self.output_gen;
+                    self.send_key("backspace", 1);
+                    if self.wait_until(ECHO_TIMEOUT, |t| t.output_gen != seen) {
+                        self.settle();
+                    }
+                    if self.term_cursor() >= cur {
+                        self.forward_delete(a, cur);
+                        break;
+                    }
                 }
                 if self.term_cursor() >= cur {
                     break;
                 }
-            }
-            let left = self.term_cursor();
-            if left > a && self.hard_breaks(a, left) > 0 {
-                self.forward_delete(a, left);
             }
         }
         self.cursor = self.term_cursor();

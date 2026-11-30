@@ -49,7 +49,7 @@ when(function() return serpis.buffer.text():find("%S") ~= nil end, function() se
     function()
       -- Normal state on the command line edits it through the shell.
       serpis.keys.feed("ESC b d w")
-      T.check("dw deletes the last word", cmdline(), "echo " .. a .. " " .. b)
+      T.check("dw deletes the last word", cmdline(), "echo " .. a .. " " .. b .. " ")
       serpis.keys.feed("^")
       local l, col = serpis.buffer.cursor()
       local line = serpis.buffer.line(l)
