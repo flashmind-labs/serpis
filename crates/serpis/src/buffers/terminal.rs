@@ -665,6 +665,18 @@ impl TerminalBuffer {
         true
     }
 
+    fn wait_echo(&mut self, from: Pos) {
+        let deadline = Instant::now() + ECHO_TIMEOUT;
+        if self.wait_until(ECHO_TIMEOUT, |t| t.term_cursor() != from) {
+            while Instant::now() < deadline {
+                let seen = self.output_gen;
+                if !self.wait_until(Duration::from_millis(5), |t| t.output_gen != seen) {
+                    break;
+                }
+            }
+        }
+    }
+
     fn send_key(&mut self, name: &str, times: usize) {
         for _ in 0..times {
             self.encode(&KeyChord::named(name), None);
@@ -844,7 +856,11 @@ impl TerminalBuffer {
             let (n, ascii) = self.cell_distance(a, b);
             let n = if ascii { n.max(1) } else { 1 };
             self.send_key(if fwd { "right" } else { "left" }, n);
-            self.wait_until(ECHO_TIMEOUT, |t| t.term_cursor() == target);
+            if ascii {
+                self.wait_until(ECHO_TIMEOUT, |t| t.term_cursor() == target);
+            } else {
+                self.wait_echo(cur);
+            }
             let now = self.term_cursor();
             let progressed = if fwd { now > cur && now <= target } else { now < cur && now >= target };
             if !progressed {
@@ -1748,7 +1764,11 @@ impl TerminalBuffer {
                 }
                 let (n, ascii) = self.cell_distance(a, cur);
                 self.send_key("backspace", if ascii { n } else { 1 });
-                self.wait_until(ECHO_TIMEOUT, |t| t.term_cursor() <= a);
+                if ascii {
+                    self.wait_until(ECHO_TIMEOUT, |t| t.term_cursor() <= a);
+                } else {
+                    self.wait_echo(cur);
+                }
                 if self.term_cursor() >= cur {
                     break;
                 }
