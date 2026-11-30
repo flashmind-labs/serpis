@@ -1786,6 +1786,7 @@ pub(crate) fn api(lua: &Lua) -> mlua::Result<Table> {
     })?)?;
     // What serpis copied last (the newest of its kill ring), nil before anything is.
     debug.set("copied", lua.create_function(|_, ()| ed(|e| e.kill_ring.last().cloned()))?)?;
+    debug.set("paste", lua.create_function(|_, text: String| ed(|e| e.handle_paste(&text)))?)?;
     // Terminal images drawn last frame (Kitty graphics): {cell = {w, h}, images = {{id, x, y, w, h}}}.
     debug.set("terminal_images", lua.create_function(|lua, id: Option<u64>| {
         let v = ed(|e| {

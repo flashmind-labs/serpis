@@ -19,6 +19,10 @@ __serpis_precmd() {
     [[ $PROMPT == *[^%]% || $PROMPT == % ]] && PROMPT=$PROMPT%
     PROMPT=$'%{\e]133;A\a%}'$PROMPT$'%{\e]133;B\a%}'
   fi
+  if [[ $PROMPT2 != *$'\e]133;B'* ]]; then
+    [[ $PROMPT2 == *[^%]% || $PROMPT2 == % ]] && PROMPT2=$PROMPT2%
+    PROMPT2=$'%{\e]133;A;k=c\a%}'$PROMPT2$'%{\e]133;B\a%}'
+  fi
 }
 
 __serpis_preexec() {

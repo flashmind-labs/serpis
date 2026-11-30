@@ -23,7 +23,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
 use libghostty_vt::key::{self, Key as GKey};
 use libghostty_vt::render::{CellIterator, CursorVisualStyle, RenderState, RowIterator};
-use libghostty_vt::screen::{CellSemanticContent, CellWide, Screen};
+use libghostty_vt::screen::{CellSemanticContent, CellWide, RowSemanticPrompt, Screen};
 use libghostty_vt::style::{RgbColor, StyleColor};
 use libghostty_vt::terminal::{Mode, Point, PointCoordinate, ScrollViewport, Terminal};
 
@@ -38,6 +38,7 @@ const PAD: f32 = 6.0;
 const SCROLLBACK_LINES: usize = 20_000;
 /// How long to wait for the program to echo an editing key before giving up on it.
 const ECHO_TIMEOUT: Duration = Duration::from_millis(400);
+const MAX_INPUT_ROWS: usize = 100;
 /// Fallback prompt detection when the shell doesn't mark prompts with OSC 133.
 pub const DEFAULT_PROMPT_REGEXP: &str = "^[^#$%>λ❯→➜]{0,60}[#$%>λ❯→➜]+[ \\x{a0}]*";
 
@@ -676,26 +677,57 @@ impl TerminalBuffer {
         row.map(|r| (r.is_wrap_continuation().unwrap_or(false), r.is_wrapped().unwrap_or(false))).unwrap_or((false, false))
     }
 
-    /// Cells between `a` and `b` (a <= b) across soft-wrapped rows, and whether they are all ASCII
-    /// (then one cell is one character, and one cursor key moves over exactly one cell).
+    fn at_hard_break(&self, p: Pos, last: usize) -> bool {
+        p.line < last && !self.row_wraps(p.line).1 && p.col >= self.line_len(p.line)
+    }
+
+    fn hard_breaks(&self, a: Pos, b: Pos) -> usize {
+        let (a, b) = ordered(a, b);
+        (a.line..b.line).filter(|&y| !self.row_wraps(y).1).count()
+    }
+
+    /// Cursor keys between `a` and `b` (a <= b): a cell each across soft-wrapped rows, one for a
+    /// newline, and whether the cells are all ASCII (then one cell is one character, and one
+    /// cursor key moves over exactly one cell).
     fn cell_distance(&self, a: Pos, b: Pos) -> (usize, bool) {
         let cols = self.cols as usize;
-        let n = (b.line * cols + b.col).saturating_sub(a.line * cols + a.col);
-        let mut ascii = true;
+        let mut n = 0;
         let mut buf = ['\0'; 16];
         let mut p = a;
-        for _ in 0..n {
+        while p < b {
+            n += 1;
+            if self.at_hard_break(p, b.line) {
+                p = Pos::new(p.line + 1, 0);
+                continue;
+            }
             if let Ok(r) = self.term.grid_ref(Self::point(p)) {
                 let k = r.graphemes(&mut buf).unwrap_or(0);
                 let wide = r.cell().and_then(|c| c.wide()).is_ok_and(|w| w != CellWide::Narrow);
                 if wide || k > 1 || (k == 1 && !buf[0].is_ascii()) {
-                    ascii = false;
-                    break;
+                    return (n, false);
                 }
             }
             p = if p.col + 1 >= cols { Pos::new(p.line + 1, 0) } else { Pos::new(p.line, p.col + 1) };
         }
-        (n, ascii)
+        (n, true)
+    }
+
+    fn marked_lines(&self, cur: usize, total: usize) -> Option<(usize, usize)> {
+        let kind = |y: usize| self.term.grid_ref(Self::point(Pos::new(y, 0))).and_then(|r| r.row()).and_then(|r| r.semantic_prompt()).unwrap_or(RowSemanticPrompt::None);
+        let prompt_cell = |y: usize| self.term.grid_ref(Self::point(Pos::new(y, 0))).and_then(|r| r.cell()).and_then(|c| c.semantic_content()).is_ok_and(|c| c == CellSemanticContent::Prompt);
+        let starts = |y: usize| kind(y) == RowSemanticPrompt::Prompt || prompt_cell(y);
+        let mut first = cur;
+        while !starts(first) {
+            if first == 0 || cur - first >= MAX_INPUT_ROWS || kind(first) != RowSemanticPrompt::Continuation {
+                return None;
+            }
+            first -= 1;
+        }
+        let mut last = cur;
+        while last + 1 < total.min(cur + MAX_INPUT_ROWS) && kind(last + 1) == RowSemanticPrompt::Continuation && !prompt_cell(last + 1) {
+            last += 1;
+        }
+        Some((first, last))
     }
 
     /// The live input region on the cursor's line, while the process runs.
@@ -718,6 +750,16 @@ impl TerminalBuffer {
         let mut last = cur.line;
         while last + 1 < total && self.row_wraps(last).1 {
             last += 1;
+        }
+        if let Some((top, bottom)) = self.marked_lines(cur.line, total) {
+            first = first.min(top);
+            while first > 0 && self.row_wraps(first).0 {
+                first -= 1;
+            }
+            last = last.max(bottom);
+            while last + 1 < total && self.row_wraps(last).1 {
+                last += 1;
+            }
         }
         // Prompt end: past the last OSC 133 prompt cell before the cursor, else the regexp.
         let mut start = None;
@@ -780,7 +822,8 @@ impl TerminalBuffer {
     }
 
     /// Move the program's cursor to `target` with arrow keys, confirming each step by its echo.
-    /// Runs of ASCII cells go in one batch; anything else one key at a time.
+    /// Up and down cross the command line's newlines (zsh's vi keymap doesn't move left or right
+    /// past one); runs of ASCII cells go in one batch; anything else one key at a time.
     fn drive_to(&mut self, target: Pos) -> bool {
         loop {
             let cur = self.term_cursor();
@@ -788,6 +831,15 @@ impl TerminalBuffer {
                 return true;
             }
             let fwd = target > cur;
+            let lines = self.hard_breaks(cur, target);
+            if lines > 0 {
+                self.send_key(if fwd { "down" } else { "up" }, lines);
+                self.wait_until(ECHO_TIMEOUT, |t| t.hard_breaks(t.term_cursor(), target) == 0);
+                if self.hard_breaks(self.term_cursor(), target) >= lines {
+                    return false;
+                }
+                continue;
+            }
             let (a, b) = ordered(cur, target);
             let (n, ascii) = self.cell_distance(a, b);
             let n = if ascii { n.max(1) } else { 1 };
@@ -807,6 +859,11 @@ impl TerminalBuffer {
         let mut buf = ['\0'; 16];
         let mut p = inp.start;
         while p < inp.end {
+            if self.at_hard_break(p, inp.end.line) {
+                cells.push((p, "\n".to_string()));
+                p = Pos::new(p.line + 1, 0);
+                continue;
+            }
             if let Ok(r) = self.term.grid_ref(Self::point(p)) {
                 let spacer = r.cell().and_then(|c| c.wide()).is_ok_and(|w| matches!(w, CellWide::SpacerTail | CellWide::SpacerHead));
                 if !spacer {
@@ -1666,6 +1723,16 @@ impl TerminalBuffer {
         self.cursor = self.term_cursor();
         self.cursor
     }
+    fn forward_delete(&mut self, a: Pos, b: Pos) {
+        let Some(inp) = self.input() else { return };
+        let cells = self.input_cells(&inp);
+        let n = cells.iter().filter(|(p, _)| (a..b).contains(p)).count();
+        let rest: Vec<String> = cells.into_iter().filter(|(p, _)| !(a..b).contains(p)).map(|(_, g)| g).collect();
+        if self.drive_to(a) {
+            self.send_key("delete", n);
+            self.wait_until(ECHO_TIMEOUT, |t| t.input_text().as_ref() == Some(&rest));
+        }
+    }
     fn raw_delete(&mut self, from: Pos, to: Pos) -> String {
         let Some(inp) = self.input() else { return String::new() };
         let (a, b) = ordered(from, to);
@@ -1685,6 +1752,10 @@ impl TerminalBuffer {
                 if self.term_cursor() >= cur {
                     break;
                 }
+            }
+            let left = self.term_cursor();
+            if left > a && self.hard_breaks(a, left) > 0 {
+                self.forward_delete(a, left);
             }
         }
         self.cursor = self.term_cursor();

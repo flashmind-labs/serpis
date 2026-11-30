@@ -10,13 +10,18 @@ end
 local function state() return serpis.buffer.modes()[1] end
 
 -- The command line after the prompt symbol `sym` and a space (the last prompt line; an empty
--- one is just the symbol: lines are trimmed).
+-- one is just the symbol: lines are trimmed), and the lines below it, joined with `|`.
 local function cmdline(sym)
-  local last
+  local lines, last = {}, nil
   for l in (serpis.buffer.text() .. "\n"):gmatch("(.-)\n") do
-    if l:sub(1, #sym) == sym then last = l end
+    table.insert(lines, (l:gsub("%s+$", "")))
+    if l:sub(1, #sym) == sym then last = #lines end
   end
-  return last and (last:sub(#sym + 2):gsub("%s+$", "")) or "<no prompt>"
+  if not last then return "<no prompt>" end
+  local out = { lines[last]:sub(#sym + 2) }
+  for i = last + 1, #lines do table.insert(out, lines[i]) end
+  while #out > 1 and out[#out] == "" do table.remove(out) end
+  return table.concat(out, "|")
 end
 
 -- { name, text, keys, want [, then_insert] }: type `text`, press `keys`, then optionally
@@ -67,8 +72,8 @@ local function run(cases, km, sym, i, done)
   if state() ~= "vim-insert" then T.press("i") end
   T.press("C-c C-c")
   serpis.defer(300, function()
-    serpis.buffer.insert(c[2])
-    serpis.defer(300, function()
+    if type(c[2]) == "function" then c[2]() else serpis.buffer.insert(c[2]) end
+    serpis.defer(type(c[2]) == "function" and 1000 or 300, function()
       T.press(c[3])
       serpis.defer(400, function()
         local function check()
@@ -114,10 +119,11 @@ end
 
 -- Run `cases` (all, or those whose names `only` lists) in each of `configs`:
 -- { label, shell setup, prompt symbol [, serpis setup before its own new terminal] }.
-return function(T_, configs, only)
+return function(T_, configs, only, own)
   T = T_
   serpis.keys.scheme("vim")
   serpis.var.set("confirm-quit-processes", "never")
+  local cases = own or cases
   local picked = cases
   if only then
     picked = {}
