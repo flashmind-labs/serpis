@@ -4409,18 +4409,37 @@ impl Buffer for ChatBuffer {
         let review_h = self.review_header_h(k).min(review_h);
         let text_rect = Rect::from_min_max(egui::pos2(card.left(), card.top() + att_h + review_h), egui::pos2(card.right(), card.bottom() - toolbar_h));
         let src = crate::text::PlainLines { lines: &self.prompt.doc.lines, face: Face::UserText };
+        let empty = self.prompt.doc.is_empty();
+        let block = empty && p_focus && shape == CursorShape::Block;
         let presp = self.prompt.view.show(ui, text_rect, &src, &theme, &ViewOptions {
             focused: p_focus,
             cursor: shape,
-            show_cursor: p_focus,
+            show_cursor: p_focus && !block,
             selection,
         });
         if presp.clicked {
             self.focus = Focus::Prompt;
         }
-        if self.prompt.doc.is_empty() {
+        if empty {
             let hint = if self.challenge_form.is_some() { "Also tell the challenger (optional)…" } else if self.running() { "Steer the agent…" } else { "Ask anything…" };
-            painter.text(text_rect.min + self.prompt.view.padding + egui::vec2(2.0, 0.0), egui::Align2::LEFT_TOP, hint, theme.prop(), theme.fg_faint);
+            let mut format = theme.format(Face::UserText);
+            format.color = theme.fg_faint;
+            let mut job = egui::text::LayoutJob::default();
+            job.append(hint, 0.0, format.clone());
+            let g = painter.layout_job(job);
+            let origin = self.prompt.view.line_origin(0).unwrap_or(text_rect.min + self.prompt.view.padding);
+            let first = g.rows.first().and_then(|r| r.glyphs.first().map(|gl| (r.pos, *gl)));
+            painter.galley(origin, g, theme.fg_faint);
+            if let (true, Some((row_pos, gl))) = (block, first) {
+                let top_left = origin + row_pos.to_vec2();
+                let baseline = top_left.y + gl.pos.y;
+                let cell = Rect::from_min_size(egui::pos2(top_left.x + gl.pos.x, baseline - gl.font_ascent), egui::vec2(gl.advance_width.max(2.0), gl.font_height));
+                painter.rect_filled(cell, 1.5, theme.cursor.gamma_multiply(0.85));
+                format.color = theme.bg;
+                let mut one = egui::text::LayoutJob::default();
+                one.append(&gl.chr.to_string(), 0.0, format);
+                painter.galley(origin, painter.layout_job(one), theme.bg);
+            }
         }
 
         // Toolbar. Clicks run commands after this frame (the buffer is busy drawing itself).

@@ -877,6 +877,19 @@ impl DocView {
     /// glyph's advance wide, its font's height tall, on its baseline), the baseline's screen y,
     /// and the character with the format it was laid out in. A line's end gets half a space of
     /// the font before it; an empty line, nothing.
+    fn glyph_band(&self, painter: &egui::Painter, p: Pos) -> Option<(f32, f32)> {
+        if let Some((cell, _, _)) = self.cursor_cell(p) {
+            return Some((cell.top(), cell.height()));
+        }
+        let pl = self.placed.iter().find(|pl| pl.line == p.line)?;
+        let mut job = LayoutJob::default();
+        job.append("X", 0.0, pl.galley.job.sections.first()?.format.clone());
+        let g = painter.layout_job(job);
+        let row = g.rows.first()?;
+        let gl = row.glyphs.first()?;
+        Some((pl.origin.y + row.pos.y + gl.pos.y - gl.font_ascent, gl.font_height))
+    }
+
     fn cursor_cell(&self, p: Pos) -> Option<(Rect, f32, Option<(String, egui::TextFormat)>)> {
         let pl = self.placed.iter().find(|pl| pl.line == p.line)?;
         let rows = &pl.galley.rows;
@@ -1359,6 +1372,7 @@ impl DocView {
         // Cursor.
         if opts.show_cursor {
             if let Some(r) = self.screen_rect(self.cursor) {
+                let r = self.glyph_band(&painter, self.cursor).map_or(r, |(top, h)| Rect::from_min_size(egui::pos2(r.left(), top), egui::vec2(r.width(), h)));
                 let color = if opts.focused { theme.cursor } else { theme.fg_faint };
                 match (opts.cursor, opts.focused) {
                     (_, false) | (CursorShape::Hollow, _) => {
