@@ -31,7 +31,7 @@ use crate::buffer::{Activity, ActivityState, Buffer, Modeline, PreviewArgs, Proc
 use crate::editor::Editor;
 use crate::impl_any;
 use crate::keys::{Key, KeyChord};
-use crate::text::{CursorShape, Pos, TextSurface, char_len, ordered};
+use crate::text::{CursorShape, Pos, TextSurface, char_len, ordered, surface_text_range};
 
 const TERM: &str = "xterm-256color";
 const PAD: f32 = 6.0;
@@ -52,7 +52,7 @@ pub enum PtyMsg {
 /// Where the program runs.
 enum Io {
     /// A child of this window, on a PTY it holds.
-    Pty { master: Arc<OwnedFd>, child: nix::unistd::Pid },
+    Pty { master: Arc<OwnedFd>, child: nix::unistd::Pid, shell: Option<String> },
     /// A terminal a machine's terminal node holds.
     Node(Box<crate::terminals::Link>),
 }
@@ -104,7 +104,7 @@ pub struct TerminalBuffer {
     /// Whether the pointer press that is down started a selection here.
     selecting: bool,
     /// Row text, filled on demand. Rows that scrolled off stay valid as output arrives.
-    row_cache: RefCell<Vec<Option<String>>>,
+    row_cache: RefCell<Vec<Option<RowText>>>,
     /// Scrollback length when `row_cache` was last invalidated.
     cached_scrollback: usize,
     /// Bumped on every chunk of output.
@@ -118,6 +118,9 @@ pub struct TerminalBuffer {
     /// The PTY closed while an edit was waiting for echo; `poll` reports it.
     exit_seen: bool,
     prompt_re: Option<regex::Regex>,
+    seen_prompt: bool,
+    last_feed: Instant,
+    insert_move: Option<InsertMove>,
     /// Last output that wasn't the echo of our own input (activity detection).
     last_output: Option<Instant>,
     last_input: Cell<Option<Instant>>,
@@ -136,6 +139,70 @@ pub struct TerminalBuffer {
     redo_log: Vec<(Vec<String>, Vec<String>)>,
     /// Edits since the last undo boundary join the newest `undo_log` entry.
     undo_open: bool,
+}
+
+struct CellSpan {
+    col: usize,
+    width: usize,
+    offset: usize,
+    len: usize,
+}
+
+struct RowText {
+    text: String,
+    len: usize,
+    spans: Vec<CellSpan>,
+}
+
+impl RowText {
+    fn to_cell(&self, offset: usize, end: bool) -> usize {
+        let (mut col, mut ch) = (0, 0);
+        for span in &self.spans {
+            if offset <= span.offset {
+                break;
+            }
+            if offset < span.offset + span.len {
+                return span.col + if end { span.width } else { 0 };
+            }
+            col = span.col + span.width;
+            ch = span.offset + span.len;
+        }
+        col + (offset - ch)
+    }
+
+    fn to_text(&self, col: usize) -> usize {
+        let (mut cell, mut ch) = (0, 0);
+        for span in &self.spans {
+            if col <= span.col {
+                break;
+            }
+            if col < span.col + span.width {
+                return span.offset;
+            }
+            cell = span.col + span.width;
+            ch = span.offset + span.len;
+        }
+        ch + (col - cell)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MoveStep {
+    Rows(usize),
+    Columns(usize),
+    Character,
+}
+
+struct InsertMove {
+    target: Pos,
+    step: Option<(Pos, MoveStep, Instant)>,
+    queued: Vec<QueuedInput>,
+    ready: bool,
+}
+
+enum QueuedInput {
+    Bytes(Vec<u8>),
+    Key(KeyChord),
 }
 
 /// The editable input on the terminal cursor's logical line (soft-wrapped rows included).
@@ -185,7 +252,7 @@ fn rgb(c: RgbColor) -> Color32 {
 
 
 /// The user's shell on a new PTY: a login shell, or one that runs `command` and ends.
-fn spawn_shell(cwd: &std::path::Path, cols: u16, rows: u16, integration: bool, command: Option<&str>) -> anyhow::Result<(OwnedFd, nix::unistd::Pid)> {
+fn spawn_shell(cwd: &std::path::Path, cols: u16, rows: u16, integration: bool, command: Option<&str>) -> anyhow::Result<(OwnedFd, nix::unistd::Pid, Option<String>)> {
     use nix::pty::{ForkptyResult, Winsize, forkpty};
     let ws = Winsize {
         ws_row: rows,
@@ -227,7 +294,7 @@ fn spawn_shell(cwd: &std::path::Path, cols: u16, rows: u16, integration: bool, c
             let _ = nix::unistd::execve(&prog, &argv, &env);
             unsafe { nix::libc::_exit(127) }
         }
-        ForkptyResult::Parent { child, master } => Ok((master, child)),
+        ForkptyResult::Parent { child, master } => Ok((master, child, command.is_none().then_some(base))),
     }
 }
 
@@ -263,7 +330,7 @@ impl TerminalBuffer {
 
     /// A shell as a child of this window, read on a thread of its own.
     fn spawn_child(ed: &mut Editor, cwd: &std::path::Path, cols: u16, rows: u16, integration: bool, command: Option<&str>, tx: mpsc::Sender<PtyMsg>) -> anyhow::Result<(Io, Sink)> {
-        let (master, child) = spawn_shell(cwd, cols, rows, integration, command)?;
+        let (master, child, shell) = spawn_shell(cwd, cols, rows, integration, command)?;
         let master = Arc::new(master);
         let reader = nix::unistd::dup(master.as_raw_fd())?;
         let repaint = ed.main_sender();
@@ -286,7 +353,7 @@ impl TerminalBuffer {
             let _ = tx.send(PtyMsg::Exit);
             repaint.repaint();
         })?;
-        Ok((Io::Pty { master: master.clone(), child }, Sink::Fd(master)))
+        Ok((Io::Pty { master: master.clone(), child, shell }, Sink::Fd(master)))
     }
 
     fn with_io(ed: &mut Editor, io: Io, sink: Sink, rx: mpsc::Receiver<PtyMsg>, cwd: std::path::PathBuf, cols: u16, rows: u16) -> anyhow::Result<Self> {
@@ -359,6 +426,9 @@ impl TerminalBuffer {
             theme_gen: None,
             exit_seen: false,
             prompt_re: regex::Regex::new(&ed.var_str("terminal-prompt-regexp").unwrap_or_else(|| DEFAULT_PROMPT_REGEXP.into())).ok(),
+            seen_prompt: false,
+            last_feed: Instant::now(),
+            insert_move: None,
             last_output: None,
             last_input: Cell::new(None),
             fg: None,
@@ -394,22 +464,26 @@ impl TerminalBuffer {
         }
     }
 
+    pub fn interrupt(&mut self) {
+        self.insert_move = None;
+        self.write(b"\x03");
+    }
+
     pub fn send_text(&mut self, text: &str) {
-        self.exit_copy_mode();
         for c in text.chars() {
             let chord = KeyChord::ch(c);
             self.encode(&chord, Some(c.to_string()));
         }
-        self.flush();
+        self.flush_input();
     }
 
     pub fn paste(&mut self, text: &str) {
-        self.exit_copy_mode();
-        self.paste_raw(text);
+        let data = self.paste_bytes(text);
+        self.send_input(&data);
     }
 
-    fn paste_raw(&self, text: &str) {
-        let bracketed = self.term.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
+    fn paste_bytes(&self, text: &str) -> Vec<u8> {
+        let bracketed = self.supports_newlines();
         let mut data = Vec::new();
         if bracketed {
             data.extend_from_slice(b"\x1b[200~");
@@ -418,7 +492,22 @@ impl TerminalBuffer {
         if bracketed {
             data.extend_from_slice(b"\x1b[201~");
         }
-        self.write(&data);
+        data
+    }
+
+    fn send_input(&mut self, data: &[u8]) {
+        if let Some(m) = &mut self.insert_move {
+            m.queued.push(QueuedInput::Bytes(data.to_vec()));
+        } else {
+            self.write(data);
+        }
+    }
+
+    fn flush_input(&mut self) {
+        if !self.out.is_empty() {
+            let out = std::mem::take(&mut self.out);
+            self.send_input(&out);
+        }
     }
 
     fn flush(&mut self) {
@@ -517,7 +606,7 @@ impl TerminalBuffer {
     fn cell_at(&self, p: Pos2) -> Pos {
         let col = ((p.x - self.origin.x) / self.cell.x).floor().clamp(0.0, self.cols.saturating_sub(1) as f32) as usize;
         let row = ((p.y - self.origin.y) / self.cell.y).floor().clamp(0.0, self.rows.saturating_sub(1) as f32) as usize;
-        Pos::new(self.viewport_top() + row, col)
+        self.to_text(Pos::new(self.viewport_top() + row, col))
     }
 
     /// Select with the mouse: press (double: words, triple: lines), drag, release. Dragging past
@@ -554,15 +643,21 @@ impl TerminalBuffer {
         }
     }
 
-    pub fn exit_copy_mode(&mut self) {
+    pub fn exit_copy_mode(&mut self, ctx: &egui::Context) {
+        if !self.copy_mode {
+            return;
+        }
+        let target = self.input().filter(|inp| (inp.first_line..=inp.last_line).contains(&self.cursor.line))
+            .map(|inp| self.to_cell(self.cursor, false).clamp(inp.start, inp.end));
+        self.leave_copy_mode();
+        if let Some(target) = target.filter(|&p| p != self.term_cursor()) {
+            self.insert_move = Some(InsertMove { target, step: None, queued: Vec::new(), ready: false });
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn leave_copy_mode(&mut self) {
         if self.copy_mode {
-            // Leaving normal state on the input line: insert where the copy cursor is.
-            if let Some(inp) = self.input() {
-                if (inp.first_line..=inp.last_line).contains(&self.cursor.line) {
-                    let target = self.cursor.clamp(inp.start, inp.end);
-                    self.drive_to(target);
-                }
-            }
             self.copy_mode = false;
             self.anchor = None;
             self.term.scroll_viewport(ScrollViewport::Bottom);
@@ -571,11 +666,9 @@ impl TerminalBuffer {
 
     pub fn enter_copy_mode(&mut self) {
         if !self.copy_mode {
+            let p = self.insert_move.take().map_or_else(|| self.term_cursor(), |m| m.target);
             self.copy_mode = true;
-            let sb = self.term.scrollback_rows().unwrap_or(0);
-            let y = self.term.cursor_y().unwrap_or(0) as usize;
-            let x = self.term.cursor_x().unwrap_or(0) as usize;
-            self.cursor = Pos::new(sb + y, x);
+            self.cursor = self.to_text(p);
         }
     }
 
@@ -586,6 +679,8 @@ impl TerminalBuffer {
             self.last_output = Some(Instant::now());
         }
         self.term.vt_write(data);
+        self.seen_prompt |= self.term.is_cursor_at_prompt().unwrap_or(false);
+        self.last_feed = Instant::now();
         self.output_gen += 1;
         self.invalidate_rows(false);
     }
@@ -599,31 +694,62 @@ impl TerminalBuffer {
         let keep = if all || full || sb < self.cached_scrollback { 0 } else { self.cached_scrollback };
         let rows = self.row_cache.get_mut();
         rows.truncate(keep);
-        rows.resize(total, None);
+        rows.resize_with(total, || None);
         self.cached_scrollback = sb;
     }
 
-    /// One screen row as text, one char per cell (blank and spacer cells are spaces).
-    fn row_text(&self, y: usize) -> String {
+    fn row_text(&self, y: usize) -> RowText {
         let mut buf = ['\0'; 16];
-        let mut s = String::new();
-        for x in 0..self.cols {
-            match self.term.grid_ref(Self::point(Pos::new(y, x as usize))) {
-                Ok(r) => match r.graphemes(&mut buf).unwrap_or(0) {
-                    0 => s.push(' '),
-                    n => s.extend(&buf[..n]),
-                },
-                Err(_) => s.push(' '),
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        let (mut x, mut offset) = (0, 0);
+        while x < self.cols as usize {
+            let r = self.term.grid_ref(Self::point(Pos::new(y, x)));
+            let n = r.as_ref().ok().and_then(|r| r.graphemes(&mut buf).ok()).unwrap_or(0);
+            let (len, width) = if n == 0 {
+                text.push(' ');
+                (1, 1)
+            } else {
+                text.extend(&buf[..n]);
+                let wide = r.and_then(|r| r.cell()).and_then(|c| c.wide()).is_ok_and(|w| w == CellWide::Wide);
+                (n, if wide { 2 } else { 1 })
+            };
+            if len != 1 || width != 1 {
+                spans.push(CellSpan { col: x, width, offset, len });
             }
+            x += width;
+            offset += len;
         }
-        s
+        text.truncate(text.trim_end().len());
+        let len = char_len(&text);
+        RowText { text, len, spans }
+    }
+
+    fn with_row<R>(&self, line: usize, f: impl FnOnce(&RowText) -> R) -> R {
+        let mut rows = self.row_cache.borrow_mut();
+        match rows.get_mut(line) {
+            Some(r) => f(r.get_or_insert_with(|| self.row_text(line))),
+            None => f(&self.row_text(line)),
+        }
+    }
+
+    fn to_cell(&self, p: Pos, end: bool) -> Pos {
+        Pos::new(p.line, self.with_row(p.line, |r| r.to_cell(p.col, end)))
+    }
+
+    fn to_text(&self, p: Pos) -> Pos {
+        Pos::new(p.line, self.with_row(p.line, |r| r.to_text(p.col)))
+    }
+
+    fn cell_line_len(&self, line: usize) -> usize {
+        self.to_cell(Pos::new(line, self.line_len(line)), true).col
     }
 
     fn point(p: Pos) -> Point {
         Point::Screen(PointCoordinate { x: p.col as u16, y: p.line as u32 })
     }
 
-    /// The terminal cursor in surface coordinates.
+    /// The terminal cursor in cell coordinates.
     fn term_cursor(&self) -> Pos {
         let sb = self.term.scrollback_rows().unwrap_or(0);
         Pos::new(sb + self.term.cursor_y().unwrap_or(0) as usize, self.term.cursor_x().unwrap_or(0) as usize)
@@ -702,7 +828,7 @@ impl TerminalBuffer {
     }
 
     fn at_hard_break(&self, p: Pos, last: usize) -> bool {
-        p.line < last && !self.row_wraps(p.line).1 && p.col >= self.line_len(p.line)
+        p.line < last && !self.row_wraps(p.line).1 && p.col >= self.cell_line_len(p.line)
     }
 
     fn hard_breaks(&self, a: Pos, b: Pos) -> usize {
@@ -710,10 +836,8 @@ impl TerminalBuffer {
         (a.line..b.line).filter(|&y| !self.row_wraps(y).1).count()
     }
 
-    /// Cursor keys between `a` and `b` (a <= b): a cell each across soft-wrapped rows, one for a
-    /// newline, and whether the cells are all ASCII (then one cell is one character, and one
-    /// cursor key moves over exactly one cell).
-    fn cell_distance(&self, a: Pos, b: Pos) -> (usize, bool) {
+    /// Keys between `a` and `b` (a <= b), if each key can be expected to span one character.
+    fn cell_distance(&self, a: Pos, b: Pos, cursor_only: bool) -> (usize, bool) {
         let cols = self.cols as usize;
         let mut n = 0;
         let mut buf = ['\0'; 16];
@@ -726,9 +850,12 @@ impl TerminalBuffer {
             }
             if let Ok(r) = self.term.grid_ref(Self::point(p)) {
                 let k = r.graphemes(&mut buf).unwrap_or(0);
-                let wide = r.cell().and_then(|c| c.wide()).is_ok_and(|w| w != CellWide::Narrow);
-                if wide || k > 1 || (k == 1 && !buf[0].is_ascii()) {
+                let wide = r.cell().and_then(|c| c.wide()).ok();
+                if k > 1 || !cursor_only && (wide.is_some_and(|w| w != CellWide::Narrow) || (k == 1 && !buf[0].is_ascii())) {
                     return (n, false);
+                }
+                if matches!(wide, Some(CellWide::SpacerHead | CellWide::SpacerTail)) {
+                    n -= 1;
                 }
             }
             p = if p.col + 1 >= cols { Pos::new(p.line + 1, 0) } else { Pos::new(p.line, p.col + 1) };
@@ -759,13 +886,25 @@ impl TerminalBuffer {
 
     /// The live input region on the cursor's line, while the process runs.
     fn input(&self) -> Option<Input> {
-        if self.exited {
+        if self.exited || self.exit_seen {
             return None;
         }
-        // Full-screen apps edit only on a recognized prompt row (Claude Code's `❯`), so vim or
-        // less never get keys replayed at them.
         let alt = self.term.active_screen().ok()? == Screen::Alternate;
-        if alt && !self.term.is_cursor_visible().unwrap_or(false) {
+        let marked = self.term.is_cursor_at_prompt().unwrap_or(false);
+        let at_prompt = if alt {
+            self.fg_agent && self.term.is_cursor_visible().unwrap_or(false)
+        } else {
+            match &self.io {
+                Io::Pty { master, child, shell: Some(shell) } => {
+                    nix::unistd::tcgetpgrp(master.as_ref()).is_ok_and(|pg| pg == *child)
+                        && (marked || !self.seen_prompt)
+                        && process_name(child.as_raw()).is_some_and(|name| name.trim_start_matches('-') == shell)
+                }
+                Io::Node(link) => link.online && marked && link.info.as_ref().is_none_or(|i| i.foreground.is_empty()),
+                _ => false,
+            }
+        };
+        if !at_prompt {
             return None;
         }
         let cur = self.term_cursor();
@@ -803,15 +942,18 @@ impl TerminalBuffer {
             Some(p) => Pos::new(p.line, p.col + 1),
             None => {
                 let text = self.line(first);
-                let m = self.prompt_re.as_ref().and_then(|re| re.find(&text)).map(|m| char_len(&text[..m.end()]));
-                if alt && m.is_none() {
+                let prompt = self.prompt_re.as_ref().and_then(|re| re.find(&text));
+                if alt && !prompt.as_ref().is_some_and(|p| p.as_str().contains('❯')) {
                     return None;
                 }
-                Pos::new(first, m.unwrap_or(0))
+                let offset = if marked { prompt.map_or(0, |p| char_len(p.as_str())) } else { char_len(prompt?.as_str()) };
+                self.to_cell(Pos::new(first, offset), true)
             }
         };
-        let start = start.min(cur);
-        let mut end = Pos::new(last, self.line_len(last)).max(cur);
+        if start > cur {
+            return None;
+        }
+        let mut end = Pos::new(last, self.cell_line_len(last)).max(cur);
         if end > cur && self.is_suggestion(cur, end) {
             end = cur;
         }
@@ -848,39 +990,134 @@ impl TerminalBuffer {
         true
     }
 
-    /// Move the program's cursor to `target` with arrow keys, confirming each step by its echo.
-    /// Up and down cross the command line's newlines (zsh's vi keymap doesn't move left or right
-    /// past one); runs of ASCII cells go in one batch; anything else one key at a time.
+    pub fn defer_key(&mut self, key: &KeyChord) -> bool {
+        if let Some(m) = &mut self.insert_move {
+            m.queued.push(QueuedInput::Key(key.clone()));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn move_step(&self, from: Pos, target: Pos) -> MoveStep {
+        let rows = self.hard_breaks(from, target);
+        if rows > 0 {
+            return MoveStep::Rows(rows);
+        }
+        let (a, b) = ordered(from, target);
+        let (n, batch) = self.cell_distance(a, b, true);
+        if batch { MoveStep::Columns(n.max(1)) } else { MoveStep::Character }
+    }
+
+    fn send_step(&mut self, step: MoveStep, fwd: bool) {
+        let arrow = if fwd { "right" } else { "left" };
+        match step {
+            MoveStep::Rows(n) => self.send_key(if fwd { "down" } else { "up" }, n),
+            MoveStep::Columns(n) => self.send_key(arrow, n),
+            MoveStep::Character => self.send_key(arrow, 1),
+        }
+    }
+
+    fn step_reached(&self, step: MoveStep, from: Pos, target: Pos) -> bool {
+        let cur = self.term_cursor();
+        match step {
+            MoveStep::Rows(_) => self.hard_breaks(cur, target) == 0,
+            MoveStep::Columns(_) => cur == target,
+            MoveStep::Character => cur != from,
+        }
+    }
+
+    fn step_progressed(&self, step: MoveStep, from: Pos, target: Pos) -> bool {
+        let cur = self.term_cursor();
+        match step {
+            MoveStep::Rows(n) => self.hard_breaks(cur, target) < n,
+            _ if target > from => cur > from && cur <= target,
+            _ => cur < from && cur >= target,
+        }
+    }
+
     fn drive_to(&mut self, target: Pos) -> bool {
         loop {
             let cur = self.term_cursor();
             if cur == target {
                 return true;
             }
-            let fwd = target > cur;
-            let lines = self.hard_breaks(cur, target);
-            if lines > 0 {
-                self.send_key(if fwd { "down" } else { "up" }, lines);
-                self.wait_until(ECHO_TIMEOUT, |t| t.hard_breaks(t.term_cursor(), target) == 0);
-                if self.hard_breaks(self.term_cursor(), target) >= lines {
-                    return false;
-                }
-                continue;
+            if !self.input().is_some_and(|inp| (inp.start..=inp.end).contains(&target)) {
+                return false;
             }
-            let (a, b) = ordered(cur, target);
-            let (n, ascii) = self.cell_distance(a, b);
-            let n = if ascii { n.max(1) } else { 1 };
-            self.send_key(if fwd { "right" } else { "left" }, n);
-            if ascii {
-                self.wait_until(ECHO_TIMEOUT, |t| t.term_cursor() == target);
-            } else {
+            let step = self.move_step(cur, target);
+            self.send_step(step, target > cur);
+            if matches!(step, MoveStep::Character) {
                 self.wait_echo(cur);
+            } else {
+                self.wait_until(ECHO_TIMEOUT, |t| t.step_reached(step, cur, target));
             }
-            let now = self.term_cursor();
-            let progressed = if fwd { now > cur && now <= target } else { now < cur && now >= target };
-            if !progressed {
-                return now == target;
+            if !self.step_progressed(step, cur, target) {
+                return false;
             }
+        }
+    }
+
+    fn poll_insert_move(&mut self, ed: &mut Editor) {
+        let Some(mut m) = self.insert_move.take() else { return };
+        if !self.input().is_some_and(|inp| (inp.start..=inp.end).contains(&m.target)) {
+            ed.warn("Terminal prompt changed before moving into Insert");
+            return;
+        }
+        let now = Instant::now();
+        if let Some((from, step, deadline)) = m.step {
+            let wake = if !self.step_reached(step, from, m.target) {
+                deadline
+            } else if matches!(step, MoveStep::Character) {
+                (self.last_feed + Duration::from_millis(5)).min(deadline)
+            } else {
+                now
+            };
+            if now < wake {
+                self.insert_move = Some(m);
+                ed.ctx.request_repaint_after(wake - now);
+                return;
+            }
+            if !self.step_progressed(step, from, m.target) {
+                ed.warn("Terminal cursor did not reach the Insert position");
+                return;
+            }
+        }
+        let cur = self.term_cursor();
+        if cur == m.target {
+            if !m.queued.is_empty() && let Some(id) = ed.this_buffer() {
+                m.ready = true;
+                self.insert_move = Some(m);
+                ed.defer(move |ed| {
+                    let queued = ed.with_buffer_as::<Self, _>(id, |t, _| {
+                        if t.insert_move.as_ref().is_some_and(|m| m.ready) {
+                            t.insert_move.take().map(|m| m.queued)
+                        } else {
+                            None
+                        }
+                    }).flatten();
+                    let Some(queued) = queued else { return };
+                    let accepts_keys = ed.current_buffer() == id && ed.minibuffer.is_none() && !ed.sidebar.focused;
+                    if !accepts_keys && queued.iter().any(|i| matches!(i, QueuedInput::Key(_))) {
+                        ed.warn("Queued terminal keys were dropped because focus changed");
+                    }
+                    for input in queued {
+                        match input {
+                            QueuedInput::Bytes(bytes) => {
+                                ed.with_buffer_as::<Self, _>(id, |t, _| t.send_input(&bytes));
+                            }
+                            QueuedInput::Key(key) if accepts_keys && ed.current_buffer() == id => ed.handle_chord(key),
+                            QueuedInput::Key(_) => {}
+                        }
+                    }
+                });
+            }
+        } else {
+            let step = self.move_step(cur, m.target);
+            self.send_step(step, m.target > cur);
+            m.step = Some((cur, step, now + ECHO_TIMEOUT));
+            self.insert_move = Some(m);
+            ed.ctx.request_repaint_after(ECHO_TIMEOUT);
         }
     }
 
@@ -957,14 +1194,17 @@ impl TerminalBuffer {
         let suf = from[pre..].iter().rev().zip(to[pre..].iter().rev()).take_while(|(a, b)| a == b).count();
         let at = |i: usize| cells.get(i).map_or(end, |c| c.0);
         let (a, b) = (at(pre), at(from.len() - suf));
+        let mid: String = to[pre..to.len() - suf].concat();
+        if mid.contains('\n') && !self.supports_newlines() {
+            return false;
+        }
         if a < b {
             self.raw_delete(a, b);
         }
-        let mid: String = to[pre..to.len() - suf].concat();
         if !mid.is_empty() {
             self.raw_insert(a, &mid);
         }
-        self.cursor = a;
+        self.cursor = self.to_text(a);
         true
     }
 
@@ -1139,9 +1379,22 @@ impl TerminalBuffer {
         let top = self.viewport_top();
         // A mouse selection, inclusive for painting (whole lines reach the right edge).
         let mouse_lines = self.mouse_sel.get().is_some_and(|m| m.unit == SelUnit::Line);
-        let mouse_paint = self
-            .mouse_selection()
-            .map(|(a, b)| if mouse_lines { (a, Pos::new(b.line, usize::MAX)) } else { (a, Pos::new(b.line, b.col.saturating_sub(1))) });
+        let mouse_paint = self.mouse_selection().map(|(a, b)| {
+            let end = if mouse_lines { usize::MAX } else { self.to_cell(b, true).col.saturating_sub(1) };
+            (self.to_cell(a, false), Pos::new(b.line, end))
+        });
+        // The copy-mode (vim visual) selection is a cell background, so its text stays readable.
+        let lines = focused && crate::packages::vim::selection_kind(ed, ed.current_buffer()) == crate::text::SelectionKind::Lines;
+        let sel = if self.copy_mode { self.anchor.map(|a| ordered(a, self.cursor)) } else { None };
+        // Visual-line selects whole rows.
+        let sel = sel.map(|(a, b)| {
+            if lines {
+                (Pos::new(a.line, 0), Pos::new(b.line, usize::MAX))
+            } else {
+                let end = self.to_cell(Pos::new(b.line, b.col.saturating_add(1)), true);
+                (self.to_cell(a, false), Pos::new(b.line, end.col.saturating_sub(1)))
+            }
+        }).or(mouse_paint);
         let Ok(snapshot) = self.render.update(&self.term) else { return };
         let colors = snapshot.colors().ok();
         let default_bg = colors.as_ref().map(|c| rgb(c.background)).unwrap_or(theme.bg);
@@ -1154,12 +1407,6 @@ impl TerminalBuffer {
         for layer in [libghostty_vt::kitty::graphics::Layer::BelowBg, libghostty_vt::kitty::graphics::Layer::BelowText] {
             self.images.paint(&self.term, layer, &painter, &image_grid);
         }
-        // The copy-mode (vim visual) selection is a cell background, so its text stays readable.
-        let lines = focused && crate::packages::vim::selection_kind(ed, ed.current_buffer()) == crate::text::SelectionKind::Lines;
-        let sel = if self.copy_mode { self.anchor.map(|a| ordered(a, self.cursor)) } else { None };
-        // Visual-line selects whole rows.
-        let sel = sel.map(|(a, b)| if lines { (Pos::new(a.line, 0), Pos::new(b.line, usize::MAX)) } else { (a, b) });
-        let sel = sel.or(mouse_paint);
         let Ok(mut row_iter) = self.rows_it.update(&snapshot) else { return };
         let mut y = origin.y;
         let mut text = String::new();
@@ -1327,14 +1574,15 @@ impl TerminalBuffer {
         let _ = snapshot.clean();
         let cursor_char = |p: Pos| self.char_at(p).filter(|c| !c.is_whitespace() && *c != '\n');
         if let Some((r, shape, color, p)) = live {
-            paint_cursor(&painter, r, shape, color, cursor_char(p), &font, default_bg);
+            paint_cursor(&painter, r, shape, color, cursor_char(self.to_text(p)), &font, default_bg);
         }
 
         // Copy-mode cursor.
         if self.copy_mode {
             if self.cursor.line >= top && self.cursor.line < top + self.rows as usize {
+                let col = self.to_cell(self.cursor, false).col;
                 let r = Rect::from_min_size(
-                    origin + egui::vec2(self.cursor.col as f32 * cell.x, (self.cursor.line - top) as f32 * cell.y),
+                    origin + egui::vec2(col as f32 * cell.x, (self.cursor.line - top) as f32 * cell.y),
                     cell,
                 );
                 let shape = if focused { vim_shape.unwrap_or(CursorShape::Block) } else { CursorShape::Hollow };
@@ -1420,6 +1668,7 @@ impl Buffer for TerminalBuffer {
         if self.fg_checked.is_none_or(|t| t.elapsed() > Duration::from_millis(400)) {
             self.sample_foreground(ed);
         }
+        self.poll_insert_move(ed);
     }
 
     fn preview(&mut self, ui: &mut egui::Ui, rect: Rect, args: PreviewArgs, ed: &mut Editor) {
@@ -1437,6 +1686,9 @@ impl Buffer for TerminalBuffer {
         let px = (((self.cell.x * ppp).round() as u32) << 16) | (self.cell.y * ppp).round() as u32;
         // Font size changes resize cells without changing the grid: images need the new size.
         if (cols, rows) != (self.cols, self.rows) || px != self.cell_px.load(Ordering::Relaxed) {
+            if (cols, rows) != (self.cols, self.rows) && self.insert_move.take().is_some() {
+                ed.warn("Terminal resized before moving into Insert");
+            }
             self.cols = cols;
             self.rows = rows;
             self.cell_px.store(px, Ordering::Relaxed);
@@ -1486,18 +1738,18 @@ impl Buffer for TerminalBuffer {
         self.paint(ui, rect, origin, self.cell, font, focused, ed);
     }
 
-    fn handle_key(&mut self, chord: &KeyChord, _ed: &mut Editor) -> bool {
+    fn handle_key(&mut self, chord: &KeyChord, ed: &mut Editor) -> bool {
         if self.exited {
             return false;
         }
         if self.copy_mode {
             if chord.is("escape") || chord.key == Key::Char('q') {
-                self.exit_copy_mode();
+                self.exit_copy_mode(&ed.ctx);
             }
             return true;
         }
         let ok = self.encode(chord, None);
-        self.flush();
+        self.flush_input();
         if ok {
             self.term.scroll_viewport(ScrollViewport::Bottom);
         }
@@ -1512,8 +1764,12 @@ impl Buffer for TerminalBuffer {
         true
     }
 
-    fn handle_paste(&mut self, text: &str, _ed: &mut Editor) -> bool {
-        self.paste(text);
+    fn handle_paste(&mut self, text: &str, ed: &mut Editor) -> bool {
+        if self.copy_mode && !self.supports_newlines() && text.contains(['\n', '\r']) {
+            ed.message("Pasting multiple lines in copy mode requires bracketed paste");
+        } else {
+            self.paste(text);
+        }
         true
     }
 
@@ -1581,7 +1837,7 @@ impl Buffer for TerminalBuffer {
         }
         match &self.io {
             // The terminal's foreground process group is the shell itself while it waits for input.
-            Io::Pty { master, child } => match nix::unistd::tcgetpgrp(master.as_ref()) {
+            Io::Pty { master, child, .. } => match nix::unistd::tcgetpgrp(master.as_ref()) {
                 Ok(pg) if pg != *child => ProcessStatus::Running(process_name(pg.as_raw()).unwrap_or_else(|| format!("pid {pg}"))),
                 _ => ProcessStatus::Idle,
             },
@@ -1627,34 +1883,43 @@ impl TextSurface for TerminalBuffer {
         self.term.total_rows().unwrap_or(0).max(1)
     }
     fn line(&self, i: usize) -> String {
-        let mut l = {
-            let mut rows = self.row_cache.borrow_mut();
-            match rows.get_mut(i) {
-                Some(r) => r.get_or_insert_with(|| self.row_text(i).trim_end().to_string()).clone(),
-                None => self.row_text(i).trim_end().to_string(),
-            }
-        };
+        let len = self.line_len(i);
+        self.with_row(i, |row| {
+            let mut text = row.text.clone();
+            text.extend(std::iter::repeat_n(' ', len.saturating_sub(row.len)));
+            text
+        })
+    }
+    fn line_len(&self, i: usize) -> usize {
         let cur = self.term_cursor();
-        if i == cur.line && !self.exited {
-            let n = char_len(&l);
-            if n < cur.col {
-                l.extend(std::iter::repeat_n(' ', cur.col - n));
-            }
+        self.with_row(i, |row| {
+            if i == cur.line && !self.exited { row.len.max(row.to_text(cur.col)) } else { row.len }
+        })
+    }
+    fn text_range(&self, from: Pos, to: Pos) -> String {
+        let (a, b) = ordered(from, to);
+        if a == b {
+            return String::new();
         }
-        l
+        surface_text_range(self, self.to_text(self.to_cell(a, false)), self.to_text(self.to_cell(b, true)))
     }
     fn cursor(&self) -> Pos {
-        if self.copy_mode { self.cursor } else { self.term_cursor() }
+        if self.copy_mode { self.cursor } else { self.to_text(self.term_cursor()) }
     }
     fn set_cursor(&mut self, p: Pos) {
         self.enter_copy_mode();
-        let mut p = self.clamp(p);
+        let p = self.clamp(p);
+        let base = self.to_text(self.to_cell(p, false));
+        let mut p = if base < p && self.cursor.line == p.line && p > self.cursor {
+            self.to_text(self.to_cell(p, true))
+        } else {
+            base
+        };
         // On the input line the prompt is not text: `0`, `h` and `b` stop where input starts.
         if let Some(inp) = self.input()
             && p.line >= inp.first_line
-            && p < inp.start
         {
-            p = inp.start;
+            p = p.max(self.to_text(inp.start));
         }
         self.cursor = p;
         self.scroll_cursor_into_view();
@@ -1681,9 +1946,11 @@ impl TextSurface for TerminalBuffer {
         if p.line < top || p.line >= top + self.rows as usize {
             return None;
         }
+        let a = self.to_cell(p, false).col;
+        let b = self.to_cell(Pos::new(p.line, p.col + 1), true).col;
         Some(Rect::from_min_size(
-            self.origin + egui::vec2(p.col as f32 * self.cell.x, (p.line - top) as f32 * self.cell.y),
-            self.cell,
+            self.origin + egui::vec2(a as f32 * self.cell.x, (p.line - top) as f32 * self.cell.y),
+            Vec2::new(self.cell.x * (b - a).max(1) as f32, self.cell.y),
         ))
     }
     fn reveal_cursor(&mut self) {
@@ -1695,17 +1962,24 @@ impl TextSurface for TerminalBuffer {
         self.input().is_some_and(|i| (i.first_line..=i.last_line).contains(&p.line) || (p.line + 1 == i.first_line && p.col >= self.line_len(p.line)))
     }
     fn text_start(&self, line: usize) -> usize {
-        self.input().filter(|i| i.start.line == line).map_or(0, |i| i.start.col)
+        self.input().filter(|i| i.start.line == line).map_or(0, |i| self.to_text(i.start).col)
+    }
+    fn supports_newlines(&self) -> bool {
+        self.term.mode(Mode::BRACKETED_PASTE).unwrap_or(false)
     }
     fn insert(&mut self, at: Pos, text: &str) -> Pos {
         let before = self.input_text();
-        let p = self.raw_insert(at, text);
+        let p = self.raw_insert(self.to_cell(at, false), text);
         self.record_edit(before);
-        p
+        self.to_text(p)
     }
     fn delete(&mut self, from: Pos, to: Pos) -> String {
         let before = self.input_text();
-        let t = self.raw_delete(from, to);
+        let (a, b) = ordered(from, to);
+        if a == b {
+            return String::new();
+        }
+        let t = self.raw_delete(self.to_cell(a, false), self.to_cell(b, true));
         self.record_edit(before);
         t
     }
@@ -1716,6 +1990,9 @@ impl TextSurface for TerminalBuffer {
     /// insert state went to the program as keys) with the line editor's undo, C-_ (readline, zle,
     /// Claude Code).
     fn undo(&mut self) -> bool {
+        if self.copy_mode && !self.editable_at(self.cursor) {
+            return false;
+        }
         let Some(cur) = self.input_text() else { return false };
         self.undo_open = false;
         if let Some((before, after)) = self.undo_log.pop() {
@@ -1730,10 +2007,13 @@ impl TextSurface for TerminalBuffer {
         if self.wait_until(ECHO_TIMEOUT, |t| t.output_gen != seen) {
             self.wait_until(Duration::from_millis(30), |_| false);
         }
-        self.cursor = self.term_cursor();
+        self.cursor = self.to_text(self.term_cursor());
         true
     }
     fn redo(&mut self) -> bool {
+        if self.copy_mode && !self.editable_at(self.cursor) {
+            return false;
+        }
         let Some(cur) = self.input_text() else { return false };
         self.undo_open = false;
         match self.redo_log.pop() {
@@ -1751,14 +2031,18 @@ impl TextSurface for TerminalBuffer {
 
 impl TerminalBuffer {
     fn raw_insert(&mut self, at: Pos, text: &str) -> Pos {
+        let bracketed = self.supports_newlines();
+        if text.contains(['\n', '\r']) && !bracketed {
+            return at;
+        }
         let Some(inp) = self.input() else { return at };
         let at = at.clamp(inp.start, inp.end);
         if !text.is_empty() && self.drive_to(at) {
             let before = self.term_cursor();
-            if self.term.mode(Mode::BRACKETED_PASTE).unwrap_or(false) {
-                self.paste_raw(text);
+            if bracketed {
+                self.write(&self.paste_bytes(text));
             } else {
-                for c in text.chars().filter(|c| *c != '\n') {
+                for c in text.chars() {
                     self.encode(&KeyChord::ch(c), Some(c.to_string()));
                 }
                 self.flush();
@@ -1770,8 +2054,9 @@ impl TerminalBuffer {
             });
             self.wait_until(ECHO_TIMEOUT, |t| expect.map_or(t.term_cursor() != before, |e| t.term_cursor() == e));
         }
-        self.cursor = self.term_cursor();
-        self.cursor
+        let cursor = self.term_cursor();
+        self.cursor = self.to_text(cursor);
+        cursor
     }
     fn forward_delete(&mut self, a: Pos, b: Pos) {
         let Some(inp) = self.input() else { return };
@@ -1790,19 +2075,19 @@ impl TerminalBuffer {
         let Some(inp) = self.input() else { return String::new() };
         let (a, b) = ordered(from, to);
         let (a, b) = (a.clamp(inp.start, inp.end), b.clamp(inp.start, inp.end));
-        let text = if a < b { self.text_range(a, b) } else { String::new() };
+        let text = if a < b { surface_text_range(self, self.to_text(a), self.to_text(b)) } else { String::new() };
         if a < b && self.drive_to(b) {
             // Backspace from the end, stopping on the echoed cursor rather than a key count:
             // one backspace may remove a whole grapheme. A line at a time: zsh's vi keymap
             // won't backspace over a newline, which is then deleted forward.
             loop {
                 let cur = self.term_cursor();
-                if cur <= a {
+                if cur <= a || self.input().is_none() {
                     break;
                 }
                 let line_start = self.line_start(cur).max(a);
                 if line_start < cur {
-                    let (n, ascii) = self.cell_distance(line_start, cur);
+                    let (n, ascii) = self.cell_distance(line_start, cur, false);
                     self.send_key("backspace", if ascii { n } else { 1 });
                     if ascii {
                         self.wait_until(ECHO_TIMEOUT, |t| t.term_cursor() <= line_start);
@@ -1825,7 +2110,7 @@ impl TerminalBuffer {
                 }
             }
         }
-        self.cursor = self.term_cursor();
+        self.cursor = self.to_text(self.term_cursor());
         text
     }
 }

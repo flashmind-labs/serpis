@@ -87,7 +87,7 @@ local function run(ci, i)
             serpis.defer(100, function() serpis.buffer.insert(c[5]); check() end)
           end, 20)
         else
-          check()
+          serpis.defer(100, check)
         end
       end, 20)
     end)

@@ -1500,9 +1500,30 @@ pub fn install(ed: &mut Editor) {
 
     // ---------------------------------------------------------------- terminal
     ed.define_command("terminal-send-escape", "Send ESC to the terminal program.", o, |ed, _| with_terminal(ed, |t, _| t.write(b"\x1b")));
-    ed.define_command("terminal-send-ctrl-c", "Send C-c to the terminal program.", o, |ed, _| with_terminal(ed, |t, _| t.write(b"\x03")));
-    ed.define_command("terminal-copy-mode", "Navigate the scrollback with motions.", o, |ed, _| with_terminal(ed, |t, _| t.enter_copy_mode()));
-    ed.define_command("terminal-exit-copy-mode", "Return to live terminal input.", o, |ed, _| with_terminal(ed, |t, _| t.exit_copy_mode()));
+    ed.define_command("terminal-send-ctrl-c", "Send C-c to the terminal program.", o, |ed, _| with_terminal(ed, |t, _| t.interrupt()));
+    ed.define_command("terminal-copy-mode", "Navigate the scrollback with motions.", o, |ed, _| {
+        let id = ed.current_buffer();
+        if !ed.meta(id).is_some_and(|m| m.major == "terminal") {
+            anyhow::bail!("Not in a terminal buffer");
+        }
+        match crate::packages::vim::state_of(ed, id) {
+            Some(crate::packages::vim::State::Insert) => {
+                ed.call("vim-normal-state");
+                Ok(())
+            }
+            Some(_) => Ok(()),
+            None => with_terminal(ed, |t, _| t.enter_copy_mode()),
+        }
+    });
+    ed.define_command("terminal-exit-copy-mode", "Return to live terminal input.", o, |ed, _| {
+        let id = ed.current_buffer();
+        if ed.meta(id).is_some_and(|m| m.major == "terminal") && crate::packages::vim::state_of(ed, id).is_some() {
+            ed.call("vim-insert-state");
+            Ok(())
+        } else {
+            with_terminal(ed, |t, ed| t.exit_copy_mode(&ed.ctx))
+        }
+    });
     ed.define_command("terminal-copy", "Copy the copy-mode selection.", o, |ed, _| {
         let t = with_terminal(ed, |t, _| t.selection().map(|(a, b)| (t.text_range(a, b), a, b)))?;
         if let Some((t, a, b)) = t {

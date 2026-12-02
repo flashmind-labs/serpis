@@ -25,5 +25,5 @@ local cases = {
 dofile(os.getenv("SERPIS_TEST_DIR") .. "/terminal_vim_lib.lua")(T, {
   { "%", "bindkey -e", "%" },
   { "% vi", "bindkey -v", "%" },
-  { "🐍", "bindkey -e; PROMPT='🐍 '", "🐍 " },
+  { "🐍", "bindkey -e; PROMPT='🐍 '", "🐍" },
 }, nil, cases)

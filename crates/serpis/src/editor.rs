@@ -1282,6 +1282,14 @@ impl Editor {
             self.describe_key_pending = false;
             return;
         }
+        let id = self.current_buffer();
+        if self.minibuffer.is_none() && !self.sidebar.focused && self.pending_keys.is_empty() && !chord.mods.sup
+            && !(chord.mods.ctrl && chord.key == crate::keys::Key::Char('c'))
+            && self.meta(id).is_some_and(|m| m.major == "terminal")
+            && self.with_buffer_as::<crate::buffers::terminal::TerminalBuffer, _>(id, |t, _| t.defer_key(&chord)) == Some(true)
+        {
+            return;
+        }
         let mut seq = self.pending_keys.clone();
         seq.push(chord.clone());
         match self.lookup(&seq) {

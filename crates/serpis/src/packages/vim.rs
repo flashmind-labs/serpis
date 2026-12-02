@@ -108,8 +108,8 @@ pub fn set_state(ed: &mut Editor, id: BufferId, st: State) {
     let major = meta.major.clone();
     // Terminals: normal/visual states navigate scrollback, insert sends keys.
     if major == "terminal" {
-        let _ = crate::commands::with_terminal(ed, |t, _| match st {
-            State::Insert => t.exit_copy_mode(),
+        ed.with_buffer_as::<crate::buffers::terminal::TerminalBuffer, _>(id, |t, ed| match st {
+            State::Insert => t.exit_copy_mode(&ed.ctx),
             _ => t.enter_copy_mode(),
         });
     }
@@ -181,6 +181,9 @@ pub fn disable(ed: &mut Editor) {
     ed.remove_owner(OWNER);
     let ids: Vec<BufferId> = ed.buffers.keys().collect();
     for id in ids {
+        if state_of(ed, id).is_some() {
+            ed.with_buffer_as::<crate::buffers::terminal::TerminalBuffer, _>(id, |t, _| t.leave_copy_mode());
+        }
         if let Some(m) = ed.meta_mut(id) {
             m.minor_modes.retain(|x| !STATES.contains(&x.as_str()));
             m.vars.remove("cursor-shape");
@@ -729,6 +732,11 @@ fn paste(ed: &mut Editor, vm: &Vim, after: bool, count: usize) -> bool {
             s.editable_at(Pos::new(l + 1, 0)) || (l > 0 && s.line_len(l - 1) > 0 && s.editable_at(Pos::new(l - 1, 0)))
         })
         .unwrap_or(false);
+    let inserts_newlines = text.trim_end_matches('\n').contains(['\n', '\r']) || (linewise && multiline);
+    if inserts_newlines && ed.with_surface(|s, _| s.editable_at(s.cursor()) && !s.supports_newlines()) == Some(true) {
+        ed.message("Putting multiple lines here requires bracketed paste");
+        return false;
+    }
     if ed.meta(id).is_some_and(|m| m.major == "terminal") && !(linewise && multiline) {
         // On the input line, paste at the cursor; elsewhere, at the program's cursor.
         let body = text.trim_end_matches('\n').repeat(count);
@@ -1098,6 +1106,10 @@ fn handle(ed: &mut Editor, vm: &mut Vim, st: State, chord: &KeyChord) -> Step {
             true
         }
         'o' | 'O' => {
+            if ed.with_surface(|s, _| s.editable_at(s.cursor()) && !s.supports_newlines()) == Some(true) {
+                ed.message("Opening a line here requires bracketed paste");
+                return Step::Done { change: false };
+            }
             let ok = ed
                 .with_surface(|s, _| {
                     let l = s.cursor().line;

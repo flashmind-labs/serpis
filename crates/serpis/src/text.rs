@@ -66,6 +66,9 @@ pub trait TextSurface {
     fn editable_at(&self, _p: Pos) -> bool {
         false
     }
+    fn supports_newlines(&self) -> bool {
+        true
+    }
     /// Insert text, returning the position after it. Read-only surfaces ignore it.
     fn insert(&mut self, at: Pos, _text: &str) -> Pos {
         at
@@ -133,18 +136,7 @@ pub trait TextSurface {
         self.anchor().map(|a| ordered(a, self.cursor()))
     }
     fn text_range(&self, from: Pos, to: Pos) -> String {
-        let (a, b) = ordered(from, to);
-        let mut out = String::new();
-        for l in a.line..=b.line.min(self.line_count().saturating_sub(1)) {
-            let s = self.line(l);
-            let start = if l == a.line { byte_idx(&s, a.col) } else { 0 };
-            let end = if l == b.line { byte_idx(&s, b.col) } else { s.len() };
-            out.push_str(&s[start.min(end)..end]);
-            if l != b.line {
-                out.push('\n');
-            }
-        }
-        out
+        surface_text_range(self, from, to)
     }
     fn char_at(&self, p: Pos) -> Option<char> {
         let s = self.line(p.line);
@@ -159,6 +151,21 @@ pub trait TextSurface {
     fn all_text(&self) -> String {
         (0..self.line_count()).map(|i| self.line(i)).collect::<Vec<_>>().join("\n")
     }
+}
+
+pub(crate) fn surface_text_range(s: &(impl TextSurface + ?Sized), from: Pos, to: Pos) -> String {
+    let (a, b) = ordered(from, to);
+    let mut out = String::new();
+    for l in a.line..=b.line.min(s.line_count().saturating_sub(1)) {
+        let line = s.line(l);
+        let start = if l == a.line { byte_idx(&line, a.col) } else { 0 };
+        let end = if l == b.line { byte_idx(&line, b.col) } else { line.len() };
+        out.push_str(&line[start.min(end)..end]);
+        if l != b.line {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
