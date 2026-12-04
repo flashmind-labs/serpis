@@ -63,8 +63,12 @@ and scan its code with the Camera.
 ## Run
 
 ```sh
-cargo run -p serpis-bin            # needs zig 0.16 on PATH (libghostty-vt is built from source)
+cargo run -p serpis-bin            # or `just run`; `just --list` shows the other tasks
 ```
+
+The build needs zig 0.16, because libghostty-vt is compiled from source. `brew install zig@0.16`
+is enough for the `just` recipes, which put brew's keg on PATH themselves. A bare `cargo build`
+needs it on PATH too: `export PATH="$(brew --prefix zig@0.16)/bin:$PATH"`.
 
 Models, keys and defaults come from the same files as pi: `~/.serpis/agent/{models.json,auth.json}`,
 falling back to `~/.pi/agent/`, plus the usual `*_API_KEY` variables. Your pi default model and
@@ -914,6 +918,9 @@ scripts/ui-test.sh --narrow  # the same at 760x560, however big the window is
 scripts/promo/build.sh     # the promo video, from a scripted run (scripts/promo/README.md)
 scripts/report-eval.sh     # agents' reports with each variant of the report skill, on real tasks (costs money: evals/report/README.md)
 ```
+
+Each of these is a `just` recipe too, with shorter names (`just test`, `just narrow`,
+`just promo`); `just --list` shows them all.
 
 Every UI test also checks that no controls overlap or spill out of their place. These are
 the composer's pills and labels and a window header's title, badges and buttons, checked in
