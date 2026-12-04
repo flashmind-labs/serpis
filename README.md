@@ -174,7 +174,9 @@ the theme's colors (`diagram.rs`). Flowcharts, sequence and state diagrams draw;
 flowchart too wide for the column is drawn top to bottom; a node under the mouse is lit with its
 lines; copied, a diagram is its source. A block that can't be drawn stays as code, saying why.
 Chats' agents also get a `diagrams` skill (`skills/diagrams`): when a diagram helps, and how to
-write one that draws. `chat-diagrams` off: neither, and every block is code.
+write one that draws. `chat-diagrams` off: neither, and every block is code. A diagram is laid
+out on a thread of its own, its code shown until it's done, and one still being written isn't
+drawn; one of more than `chat-diagrams-max-lines` lines (300) stays code.
 
 In a chat, the prompt and the transcript are separate: selections, edits, `gg` and `G` act on
 the one that has focus. In vim normal state the prompt sits below the transcript: `k` on the

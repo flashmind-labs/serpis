@@ -6,7 +6,8 @@
 //! edge's label) is told by the color ariel gave it, its default theme being a fixed palette.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use egui::{Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 
@@ -108,31 +109,95 @@ impl Placed {
 
 /// The diagram `src` (Mermaid) laid out for a column `avail` points wide, its text the size of
 /// a chat's (`font_px`, measured by `width_of`). A flowchart drawn left to right that doesn't
-/// fit is drawn top to bottom instead, when that keeps it larger.
+/// fit is drawn top to bottom instead, when that keeps it larger. This waits for the layout,
+/// which for a big flowchart can take minutes: the UI uses [`layout_in_background`].
 pub fn layout(src: &str, font_px: f32, width_of: &mut dyn FnMut(&str) -> f32, avail: f32) -> Result<Placed, String> {
+    let key = placed_key(src, font_px, avail, width_of);
+    if let Some(hit) = PLACED.lock().unwrap().get(&key) {
+        return hit.clone();
+    }
+    let placed = arrange(src, font_px / 16.0, avail).map(|d| place(Arc::new(d), font_px, width_of, avail));
+    remember(key, &placed);
+    placed
+}
+
+/// [`layout`] without waiting: the layout runs on a thread of its own, and until it is done this
+/// is `None`. When it is done, [`generation`] goes up and `ctx` is asked to paint again.
+pub fn layout_in_background(src: &str, font_px: f32, width_of: &mut dyn FnMut(&str) -> f32, avail: f32, ctx: &egui::Context) -> Option<Result<Placed, String>> {
+    let key = placed_key(src, font_px, avail, width_of);
+    if let Some(hit) = PLACED.lock().unwrap().get(&key) {
+        return Some(hit.clone());
+    }
+    let job = job_key(src, font_px, avail);
+    let done = {
+        let mut jobs = JOBS.lock().unwrap();
+        match jobs.get(&job) {
+            Some(Some(done)) => done.clone(),
+            Some(None) => return None,
+            None => {
+                if jobs.len() > 256 {
+                    jobs.retain(|_, j| j.is_none());
+                }
+                jobs.insert(job, None);
+                let (src, ctx) = (src.to_string(), ctx.clone());
+                std::thread::Builder::new()
+                    .name("diagram-layout".into())
+                    .spawn(move || {
+                        let d = arrange(&src, font_px / 16.0, avail).map(Arc::new);
+                        JOBS.lock().unwrap().insert(job, Some(d));
+                        GENERATION.fetch_add(1, Ordering::SeqCst);
+                        ctx.request_repaint();
+                    })
+                    .ok()?;
+                return None;
+            }
+        }
+    };
+    let placed = done.map(|d| place(d, font_px, width_of, avail));
+    remember(key, &placed);
+    Some(placed)
+}
+
+/// Goes up each time a layout started by [`layout_in_background`] is done: what was drawn
+/// before it may have a diagram to show now.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::SeqCst)
+}
+
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// A layout by [`arrange`]: `None` while it runs.
+type Job = Option<Result<Arc<Diagram>, String>>;
+/// Layouts by [`job_key`].
+static JOBS: LazyLock<Mutex<HashMap<u64, Job>>> = LazyLock::new(Default::default);
+/// Diagrams placed, by [`placed_key`].
+static PLACED: LazyLock<Mutex<HashMap<u64, Result<Placed, String>>>> = LazyLock::new(Default::default);
+
+/// What a layout depends on: the source, the text size and the column's width (to 8 points).
+fn job_key(src: &str, font_px: f32, avail: f32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     src.hash(&mut h);
     font_px.to_bits().hash(&mut h);
     ((avail / 8.0).round() as i32).hash(&mut h);
-    width_of("Mmmm abcdefghij 0123").to_bits().hash(&mut h);
-    let key = h.finish();
-    static CACHE: Mutex<Option<HashMap<u64, Result<Placed, String>>>> = Mutex::new(None);
-    if let Some(hit) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
-        return hit.clone();
-    }
-    let placed = place(src, font_px, width_of, avail);
-    let mut cache = CACHE.lock().unwrap();
-    let cache = cache.get_or_insert_with(HashMap::new);
+    h.finish()
+}
+
+/// What a placed diagram depends on: its layout, and the font that measures its text.
+fn placed_key(src: &str, font_px: f32, avail: f32, width_of: &mut dyn FnMut(&str) -> f32) -> u64 {
+    job_key(src, font_px, avail) ^ (width_of("Mmmm abcdefghij 0123").to_bits() as u64).rotate_left(17)
+}
+
+fn remember(key: u64, placed: &Result<Placed, String>) {
+    let mut cache = PLACED.lock().unwrap();
     if cache.len() > 256 {
         cache.clear();
     }
     cache.insert(key, placed.clone());
-    placed
 }
 
-fn place(src: &str, font_px: f32, width_of: &mut dyn FnMut(&str) -> f32, avail: f32) -> Result<Placed, String> {
-    let r = font_px / 16.0;
+/// The slow part: ariel's layout, read back, turned downward when that fits `avail` better.
+/// `r` is the chat's text size over ariel's 16px.
+fn arrange(src: &str, r: f32, avail: f32) -> Result<Diagram, String> {
     let mut first = parse(&render(src)?)?;
     // The kind of diagram, as its source says (the SVG doesn't always).
     first.kind = src.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("%%")).and_then(|l| l.split_whitespace().next()).unwrap_or("").to_string();
@@ -146,7 +211,13 @@ fn place(src: &str, font_px: f32, width_of: &mut dyn FnMut(&str) -> f32, avail: 
         t.kind = std::mem::take(&mut d.kind);
         d = t;
     }
-    let scale = r * fit(&d);
+    Ok(d)
+}
+
+/// `d` scaled to fit `avail`, its text sized for serpis's font.
+fn place(d: Arc<Diagram>, font_px: f32, width_of: &mut dyn FnMut(&str) -> f32, avail: f32) -> Placed {
+    let r = font_px / 16.0;
+    let scale = r * (avail / (d.size.x * r)).min(1.0);
     // ariel sizes boxes for Liberation Sans; where serpis's font runs wider, its text is set a
     // little smaller so it stays inside them.
     let mut text = 1.0f32;
@@ -166,7 +237,7 @@ fn place(src: &str, font_px: f32, width_of: &mut dyn FnMut(&str) -> f32, avail: 
             }
         }
     }
-    Ok(Placed { diagram: Arc::new(d), scale, text: text.clamp(0.8, 1.0) })
+    Placed { diagram: d, scale, text: text.clamp(0.8, 1.0) }
 }
 
 /// A left-to-right flowchart as top-to-bottom.

@@ -147,6 +147,8 @@ pub struct ChatBuffer {
     /// chat-show-thinking as last drawn; changing it unfolds what was folded by hand.
     show_thinking: bool,
     dirty: bool,
+    /// `diagram::generation()` when last rebuilt: when it moves on, a diagram may be ready.
+    diagram_generation: u64,
     pub view: DocView,
     /// The transcript's view in a picker's preview: its own scroll, and line heights measured
     /// at the preview's width, so previewing never moves or re-measures the window's.
@@ -222,6 +224,7 @@ impl ChatBuffer {
             thinking_lines: Vec::new(),
             show_thinking: true,
             dirty: true,
+            diagram_generation: 0,
             view,
             preview_view: DocView::default(),
             focus: Focus::Prompt,
@@ -708,6 +711,7 @@ impl ChatBuffer {
     // ------------------------------------------------------------------
 
     fn rebuild(&mut self, ed: &Editor) {
+        self.diagram_generation = crate::diagram::generation();
         let t = &ed.theme;
         let show_thinking = ed.var_bool("chat-show-thinking");
         let output_lines = ed.var("chat-task-output-lines").and_then(Value::as_u64).unwrap_or(8) as usize;
@@ -722,7 +726,11 @@ impl ChatBuffer {
         let m = Measure::Fonts(&ed.ctx, t);
         // A readable line for prose: chat-measure characters of the reading font, an average
         // character being a 26th of its lowercase alphabet (as in Bringhurst's copyfitting).
-        let diagrams = ed.var_bool("chat-diagrams");
+        // Drawn (chat-diagrams), up to chat-diagrams-max-lines lines of source (0: any size).
+        let diagrams = ed.var_bool("chat-diagrams").then(|| match ed.var("chat-diagrams-max-lines").and_then(Value::as_u64) {
+            Some(0) => usize::MAX,
+            n => n.unwrap_or(300) as usize,
+        });
         let measure = ed.var("chat-measure").and_then(Value::as_f64).filter(|n| *n > 0.0).map(|n| n as f32 * m.width("abcdefghijklmnopqrstuvwxyz", Face::AssistantText) / 26.0);
         // The report each finished run ends with (chat-report): entry index → its words.
         let reports = if ed.var_bool("chat-report") {
@@ -1844,7 +1852,7 @@ pub fn check_mark(text: &str) -> Option<(&'static str, Face)> {
 /// callout card, checks marked by what they found, each section's heading with its count.
 /// Prose wraps at `measure` and is `scale` times its usual size.
 #[allow(clippy::too_many_arguments)]
-fn report_lines(sh: &Shaped, t: &crate::theme::Theme, m: &Measure, avail: f32, surface: Color32, measure: Option<f32>, scale: f32, diagrams: bool) -> Vec<StyledLine> {
+fn report_lines(sh: &Shaped, t: &crate::theme::Theme, m: &Measure, avail: f32, surface: Color32, measure: Option<f32>, scale: f32, diagrams: Option<usize>) -> Vec<StyledLine> {
     let k = m.scale();
     let prose = |l: &mut StyledLine, s: f32| {
         if !is_prose(l) {
@@ -1936,7 +1944,7 @@ fn is_prose(l: &StyledLine) -> bool {
 /// instead (`indent` is within it).
 fn user_lines(text: &str, t: &crate::theme::Theme, m: &Measure, avail: f32) -> Vec<StyledLine> {
     let k = m.scale();
-    markdown_lines(text, t, m, avail, false)
+    markdown_lines(text, t, m, avail, None)
         .into_iter()
         .map(|mut l| {
             if l.face == Face::AssistantText {
@@ -1950,7 +1958,8 @@ fn user_lines(text: &str, t: &crate::theme::Theme, m: &Measure, avail: f32) -> V
         .collect()
 }
 
-fn markdown_lines(text: &str, t: &crate::theme::Theme, m: &Measure, avail: f32, diagrams: bool) -> Vec<StyledLine> {
+/// `diagrams`: Mermaid blocks are drawn, up to this many lines of source.
+fn markdown_lines(text: &str, t: &crate::theme::Theme, m: &Measure, avail: f32, diagrams: Option<usize>) -> Vec<StyledLine> {
     let k = m.scale();
     let mut out: Vec<StyledLine> = Vec::new();
     let src: Vec<&str> = text.split('\n').collect();
@@ -1977,14 +1986,29 @@ fn markdown_lines(text: &str, t: &crate::theme::Theme, m: &Measure, avail: f32, 
                 code.push(src[i]);
                 i += 1;
             }
+            let closed = i < src.len();
             i += 1;
             // A Mermaid diagram, drawn (chat-diagrams); one that can't be is shown as code, saying so.
+            // One still being written (no closing fence) stays code: drawn, each token would lay
+            // it out again. In a window it is laid out off the UI thread, code until it's done.
+            // One too big (chat-diagrams-max-lines) stays code: a layout's time grows about as
+            // the cube of its size, 5 s for a flowchart of 480 lines.
             let mut caption = lang.clone();
-            if diagrams && lang.eq_ignore_ascii_case("mermaid") {
+            let size = code.iter().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("%%")).count();
+            let max = diagrams.filter(|_| closed && lang.eq_ignore_ascii_case("mermaid"));
+            if let Some(max) = max.filter(|max| size > *max) {
+                caption = format!("mermaid · not drawn: {size} lines, more than chat-diagrams-max-lines ({max})");
+            } else if max.is_some() {
                 let src = code.join("\n");
                 let font_px = t.format(Face::AssistantText).font_id.size;
-                match crate::diagram::layout(&src, font_px, &mut |s| m.width(s, Face::AssistantText), avail) {
-                    Ok(placed) => {
+                let mut width_of = |s: &str| m.width(s, Face::AssistantText);
+                let laid = match m {
+                    Measure::Fonts(ctx, _) => crate::diagram::layout_in_background(&src, font_px, &mut width_of, avail, ctx),
+                    _ => Some(crate::diagram::layout(&src, font_px, &mut width_of, avail)),
+                };
+                match laid {
+                    None => caption = "mermaid · drawing…".into(),
+                    Some(Ok(placed)) => {
                         // Centered in the column, like a figure; copied, it is its source again.
                         let side = ((avail - placed.size().x) / 2.0).max(0.0);
                         out.push(StyledLine::new(format!("```mermaid\n{src}\n```"), Face::Meta).diagram(placed).indent(side).gap(gap.max(16.0 * k)).pad(4.0 * k, 4.0 * k));
@@ -1992,7 +2016,7 @@ fn markdown_lines(text: &str, t: &crate::theme::Theme, m: &Measure, avail: f32, 
                         prev_list = false;
                         continue;
                     }
-                    Err(e) => caption = format!("mermaid · not drawn: {e}"),
+                    Some(Err(e)) => caption = format!("mermaid · not drawn: {e}"),
                 }
             }
             let mut lines: Vec<StyledLine> = Vec::new();
@@ -4098,6 +4122,9 @@ impl Buffer for ChatBuffer {
 
     fn poll(&mut self, ed: &mut Editor) {
         self.node.flush(ed);
+        if self.diagram_generation != crate::diagram::generation() {
+            self.dirty = true;
+        }
         if self.running() {
             // Keep elapsed timers ticking.
             self.dirty = true;
@@ -4176,7 +4203,7 @@ impl Buffer for ChatBuffer {
         let settings = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            for name in ["chat-measure", "chat-diagrams", "chat-report", "chat-report-min-words", "chat-report-scale", "chat-report-background"] {
+            for name in ["chat-measure", "chat-diagrams", "chat-diagrams-max-lines", "chat-report", "chat-report-min-words", "chat-report-scale", "chat-report-background"] {
                 ed.var(name).map(Value::to_string).hash(&mut h);
             }
             h.finish()
@@ -5356,7 +5383,7 @@ mod tests {
         let t = crate::theme::Theme::default();
         let m = Measure::Chars(8.0);
         let md = "Results:\n\n| Run | Lead |\n|---|--:|\n| 1 connection, 60s | **91%** |\n| 3 | `x` |\n\nafter";
-        let lines = markdown_lines(md, &t, &m, 2000.0, false);
+        let lines = markdown_lines(md, &t, &m, 2000.0, None);
         let rows = table(&lines);
         assert_eq!(rows.len(), 3, "header and two rows, no ASCII rules");
         assert_eq!(rows[0].text, "Run Lead");
@@ -5373,7 +5400,7 @@ mod tests {
         assert!(rows[0].block.unwrap().top && rows[2].block.unwrap().bottom);
         assert!(rows.iter().all(|l| l.rule_below.is_some()));
         assert!(lines.iter().any(|l| l.text == "after"));
-        assert!(table(&markdown_lines("| not a table", &t, &m, 2000.0, false)).is_empty());
+        assert!(table(&markdown_lines("| not a table", &t, &m, 2000.0, None)).is_empty());
     }
 
     #[test]
@@ -5382,7 +5409,7 @@ mod tests {
         // centered in a digit's width; and a 1 in code is left as it is.
         let t = crate::theme::Theme::default();
         let m = Measure::NarrowOne(8.0);
-        let rows = markdown_lines("| Hit rate |\n|--:|\n| 71% |\n| 78% |\n| `1` |", &t, &m, 2000.0, false);
+        let rows = markdown_lines("| Hit rate |\n|--:|\n| 71% |\n| 78% |\n| `1` |", &t, &m, 2000.0, None);
         let rows = table(&rows);
         let x = |l: &StyledLine, at: usize| -> f32 { l.pads.iter().filter(|(o, _)| *o <= at).map(|(_, w)| *w).sum::<f32>() + m.width(&l.text[..at], l.face) };
         assert_eq!(x(rows[1], 0), x(rows[2], 0), "71% starts where 78% does");
@@ -5396,7 +5423,7 @@ mod tests {
         let t = crate::theme::Theme::default();
         let m = Measure::Chars(8.0);
         let md = "| Run | Result |\n|---|---|\n| 1 connection, 180s, Rust and Python together | ~1% / -90ms in both |\n| 3 | ok |";
-        let rows = markdown_lines(md, &t, &m, 300.0, false);
+        let rows = markdown_lines(md, &t, &m, 300.0, None);
         let rows = table(&rows);
         assert!(rows.len() > 3, "the long row wraps: {:?}", rows.iter().map(|l| &l.text).collect::<Vec<_>>());
         // Every physical line fits: its last cell ends inside the column.
@@ -5410,10 +5437,55 @@ mod tests {
     #[test]
     fn lists_hang_their_markers() {
         let t = crate::theme::Theme::default();
-        let lines = markdown_lines("- one\n- two\n  - nested\n3. three", &t, &Measure::Chars(8.0), 800.0, false);
+        let lines = markdown_lines("- one\n- two\n  - nested\n3. three", &t, &Measure::Chars(8.0), 800.0, None);
         let markers: Vec<&str> = lines.iter().filter_map(|l| l.marker.as_ref().map(|(m, _)| m.as_str())).collect();
         assert_eq!(markers, ["•", "•", "•", "3."]);
         assert_eq!(lines[0].text, "one");
         assert!(lines[2].indent > lines[1].indent);
+    }
+
+    #[test]
+    fn a_diagram_still_being_written_stays_code() {
+        let t = crate::theme::Theme::default();
+        let m = Measure::Chars(8.0);
+        let src = "```mermaid\nflowchart LR\n  A --> B";
+        assert!(markdown_lines(src, &t, &m, 800.0, Some(usize::MAX)).iter().all(|l| l.diagram.is_none()), "no closing fence yet");
+        let done = format!("{src}\n```");
+        assert!(markdown_lines(&done, &t, &m, 800.0, Some(usize::MAX)).iter().any(|l| l.diagram.is_some()));
+    }
+
+    #[test]
+    fn a_diagram_too_big_stays_code() {
+        let t = crate::theme::Theme::default();
+        let m = Measure::Chars(8.0);
+        let md = "```mermaid\nflowchart LR\n  %% a comment\n\n  A --> B\n  B --> C\n```";
+        assert!(markdown_lines(md, &t, &m, 800.0, Some(3)).iter().any(|l| l.diagram.is_some()), "3 lines: comments and blank lines don't count");
+        let lines = markdown_lines(md, &t, &m, 800.0, Some(2));
+        assert!(lines.iter().all(|l| l.diagram.is_none()));
+        assert!(lines.iter().any(|l| l.text == "mermaid · not drawn: 3 lines, more than chat-diagrams-max-lines (2)"), "saying why");
+    }
+
+    #[test]
+    fn in_a_window_a_diagram_is_laid_out_off_the_ui_thread() {
+        let t = crate::theme::Theme::default();
+        let ctx = egui::Context::default();
+        let m = Measure::Fonts(&ctx, &t);
+        // Unique to this test, so no other test has laid it out already.
+        let md = "```mermaid\nflowchart LR\n  OffThread1 --> OffThread2\n```";
+        let before = crate::diagram::generation();
+        let pass = |f: &dyn Fn()| ctx.run_pass(Default::default(), |_| f()).textures_delta.clear();
+        pass(&|| {
+            let lines = markdown_lines(md, &t, &m, 800.0, Some(usize::MAX));
+            assert!(lines.iter().all(|l| l.diagram.is_none()), "not waited for");
+            assert!(lines.iter().any(|l| l.text == "mermaid · drawing…"));
+        });
+        let start = Instant::now();
+        while crate::diagram::generation() == before {
+            assert!(start.elapsed() < Duration::from_secs(20), "the layout finishes");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pass(&|| {
+            assert!(markdown_lines(md, &t, &m, 800.0, Some(usize::MAX)).iter().any(|l| l.diagram.is_some()), "drawn once it's done");
+        });
     }
 }
