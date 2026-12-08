@@ -125,6 +125,7 @@ class Handler(BaseHTTPRequestHandler):
                 "report_rule": "your last message is a report" in text_of(messages[0].get("content")) if messages and messages[0].get("role") == "system" else False,
                 "report_text": '<skill name="report">' in text_of(messages[0].get("content")) if messages and messages[0].get("role") == "system" else False,
                 "diagrams_skill": "<name>diagrams</name>" in text_of(messages[0].get("content")) if messages and messages[0].get("role") == "system" else False,
+                "whiteboard_rule": "**Whiteboard:**" in text_of(messages[0].get("content")) if messages and messages[0].get("role") == "system" else False,
             }) + "\n")
 
         prompt = prompt_of(last.get("content"))
@@ -201,6 +202,48 @@ class Handler(BaseHTTPRequestHandler):
                     call = ("bash", {"command": "sleep 20"})
             if prompt.startswith("Prove this finding"):
                 delta["content"] = "[confirmed] With 8 threads it fails.\nEvidence: 3 of 500 runs failed with 8 threads."
+            if prompt.startswith('<skill name="whiteboard"'):
+                delta["content"] = (
+                    "## Whiteboard 1/2 · Tradeoff\n\n"
+                    "We used optimistic concurrency on the queue row instead of a serializable transaction. "
+                    "What breaks under high write contention, and how does a caller observe it?"
+                )
+            elif prompt.startswith("ANSWER_SOLID"):
+                delta["content"] = (
+                    "**Verdict:** Solid — avoids holding DB locks across network calls.\n\n"
+                    "## Whiteboard 2/2 · Adversarial\n\n"
+                    "What happens if an upstream sender delivers the exact same webhook twice?"
+                )
+            elif prompt.startswith("ANSWER_MISALIGNED"):
+                delta["content"] = (
+                    "**Verdict:** Misaligned — duplicate deliveries currently return 409 instead of 200.\n\n"
+                    "## Whiteboard Defense: Changes wanted\n\n"
+                    "Good grasp of the locking tradeoff, with one webhook contract mismatch to fix.\n\n"
+                    "## Covered\n"
+                    "- **Tradeoff:** Solid — optimistic locking under burst contention.\n"
+                    "- **Adversarial:** Misaligned — duplicate webhook status code.\n\n"
+                    "## Changes wanted\n"
+                    "- Return 200 on duplicate webhook deliveries instead of 409.\n"
+                )
+            elif prompt.startswith("Explain question ") or prompt.startswith("Skip question "):
+                delta["content"] = (
+                    "**Verdict:** Explained — optimistic retries surface as 409s and callers back off.\n\n"
+                    "## Whiteboard Defense: Ready\n\n"
+                    "Solid understanding of the queue and retry boundaries.\n\n"
+                    "## Covered\n"
+                    "- **Tradeoff:** Explained — optimistic concurrency tradeoffs.\n"
+                )
+            elif prompt.startswith("End the Whiteboard Defense"):
+                delta["content"] = (
+                    "## Whiteboard Defense: Ready\n\n"
+                    "Wrapped up early with solid coverage.\n"
+                )
+            elif prompt.startswith("From the Whiteboard Defense, please make these changes"):
+                delta["content"] = (
+                    "Done: duplicate webhook deliveries now return 200.\n\n"
+                    "## Changed\n"
+                    "- **Idempotent webhook response** (`src/webhook.rs:42`): return 200 on duplicate delivery keys.\n"
+                )
             if prompt.startswith("LINKS"):
                 delta["content"] = "[Docs](https://example.com/docs) are here, or see https://example.org/page."
             if prompt.startswith("INLINE"):
