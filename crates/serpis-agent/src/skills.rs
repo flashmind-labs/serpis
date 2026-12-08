@@ -82,15 +82,16 @@ fn builtin_skills(agent_dir: &Path, wanted: &[String]) -> Vec<Skill> {
 /// report in another shape (one only it can read, it is told to load when it starts).
 pub fn report_rule(skills: &[Skill], also: &HashSet<String>) -> Option<String> {
     let lead = "When you finish a task, or stop before it is done, your last message is a report";
+    let scope = "A task is work you were asked to get done: changing code, running commands, tracking down a bug, a review. A question, research, a plan or ideas talked through get a conversational reply instead. If the person turns reports off for the chat, every reply is conversational until they turn them back on.";
     let skill = skills.iter().find(|s| s.name == "report" && !s.explicit_only);
     let text = skill.and_then(|s| std::fs::read_to_string(&s.file).ok());
     let body = text.as_deref().map(|t| frontmatter(t).map_or(t, |(_, b)| b).trim()).filter(|b| !b.is_empty());
     match body {
         Some(body) => Some(format!(
-            "{lead}, written exactly as the `report` skill below says, every time, your reply to review comments too. Keep it in mind from the start. Another skill, the person or their review comments may say what to report (a review's findings, \"say what you did for each\"): that decides what goes in, the skill decides the shape.\n\n<skill name=\"report\">\n{body}\n</skill>"
+            "{lead}, written exactly as the `report` skill below says, every time, your reply to review comments too. Keep it in mind from the start. {scope} Another skill, the person or their review comments may say what to report (a review's findings, \"say what you did for each\"): that decides what goes in, the skill decides the shape.\n\n<skill name=\"report\">\n{body}\n</skill>"
         )),
         None => (skill.is_some() || also.contains("report")).then(|| {
-            format!("{lead}: load the `report` skill when you start a task, not when you finish it, and write the report exactly as it says, every time, your reply to review comments too.")
+            format!("{lead}: load the `report` skill when you start a task, not when you finish it, and write the report exactly as it says, every time, your reply to review comments too. {scope}")
         }),
     }
 }
@@ -352,6 +353,7 @@ mod tests {
         // Its text comes with the rule, without the frontmatter.
         let rule = report_rule(&skills, &HashSet::new()).unwrap();
         assert!(rule.contains("`## Needs you`") && !rule.contains("description:"), "{rule}");
+        assert!(rule.contains("turns reports off for the chat"), "{rule}");
         // An old copy is brought up to date.
         std::fs::write(&report.file, "---\ndescription: old\n---\n").unwrap();
         assert_eq!(std::fs::read_to_string(&discover(&places).into_iter().find(|s| s.name == "report").unwrap().file).unwrap(), BUILTIN[0].1);
@@ -360,7 +362,7 @@ mod tests {
         let mine = discover(&places).into_iter().find(|s| s.name == "report").unwrap();
         assert_eq!((mine.source.as_str(), mine.description.as_str()), ("user", "Mine."));
         // With nothing to bring, it is to be loaded.
-        assert!(report_rule(&[mine], &HashSet::new()).is_some_and(|r| r.contains("load the `report` skill when you start")));
+        assert!(report_rule(&[mine], &HashSet::new()).is_some_and(|r| r.contains("load the `report` skill when you start") && r.contains("turns reports off for the chat")));
         // Off: neither it nor the rule.
         std::fs::remove_dir_all(agent.join("skills")).unwrap();
         let diagrams = skills.iter().find(|s| s.name == "diagrams").expect("the diagrams skill");

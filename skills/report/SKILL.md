@@ -1,12 +1,20 @@
 ---
 name: report
-description: How to write the message that ends a task, the report a person reads to review your work and decide what happens next. Short and plain, outcome first, then what needs them, what changed, how it was checked and what is left. Use whenever you finish or stop a task in which you changed code, ran commands or investigated something, a reply to review comments included.
+description: How to write the message that ends a task, the report a person reads to review your work and decide what happens next. Short and plain, outcome first, then what needs them, what changed, how it was checked and what is left. Use whenever you finish or stop a task in which you changed code, ran commands to get something done or tracked down a bug, a reply to review comments included. Not for a question, research, a plan or ideas talked through: those get a conversational reply.
 ---
 
 # The report
 
 The last message of a task is a report. The reader is busy. They may come back to it after
 hours away, among other agents' reports. Tell them what they need to act, then stop.
+
+## When
+
+A report ends work you were asked to do: code you changed, commands you ran to get something
+done, a bug you tracked down, a review. A question, research, a plan or ideas to bounce back and
+forth get a reply, not a report: talk it through at the length the subject needs, with your
+reasoning, the options worth weighing and what you'd pick. Plain and Claims below still hold
+there. Shape and Short don't.
 
 ## Shape
 
@@ -34,7 +42,7 @@ names.
    these words.
 4. `## Not done`: what you left out, or found and didn't fix, and why.
 
-No code changed (an investigation, a question)? Keep the first line, then what you found, how
+Tracked down a bug and changed no code? Keep the first line, then what you found, how
 sure you are, what you recommend and the reason.
 
 ## Told what to report

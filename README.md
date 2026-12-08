@@ -110,7 +110,11 @@ in the agent directory's `builtin-skills`, its text in their system prompt so th
 the start) and are told to end every task with a report written as it says: `Done`, `Partly done` or `Blocked` and the result first, then what needs you (each with a
 recommendation), what changed, how it was checked and what wasn't, what's left; each claim saying
 how it is known, short and plain, with no padding. A skill of yours named `report` is
-used instead; `chat-report-skill` off, neither.
+used instead; `chat-report-skill` off, neither. A report ends work (code changed, commands run, a
+bug tracked down, a review): questions, research, plans and ideas talked through get a
+conversational reply. `examples/extensions/report-mode.lua` turns reports off for one chat
+(`C-c ,` or the header's "no reports" pill), from its next message, without touching the
+system prompt.
 
 When an agent finishes a run, its last message is its report if it has the report shape or
 80 words or more (`chat-report`, `chat-report-min-words`): it sits on its own surface, a size up
