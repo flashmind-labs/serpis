@@ -130,6 +130,11 @@ pub struct ChatBuffer {
     /// A report's challenge being set up in the composer (its text is the note), and what was
     /// typed there before.
     challenge_form: Option<(ChallengeForm, String)>,
+    /// A Whiteboard Defense being set up in the composer (its text is the optional focus), and
+    /// what was typed there before.
+    whiteboard_form: Option<(crate::chat_whiteboard::Form, String)>,
+    /// Number of completed Whiteboard Defenses already announced via `chat-whiteboard-finished`.
+    whiteboard_done_notified: usize,
     /// The report just copied from its header, and when (its icon shows a tick a moment).
     report_copied: Option<(usize, f64)>,
     /// Each report's header line: (line, entry), for its Challenge button.
@@ -237,6 +242,8 @@ impl ChatBuffer {
             commenting: None,
             review_open: false,
             challenge_form: None,
+            whiteboard_form: None,
+            whiteboard_done_notified: 0,
             report_copied: None,
             report_heads: Vec::new(),
             comment_lines: Vec::new(),
@@ -517,6 +524,10 @@ impl ChatBuffer {
         // Writing a comment: sending saves it to the review.
         if self.commenting.is_some() {
             self.save_comment(ed);
+            return;
+        }
+        if self.whiteboard_form.is_some() {
+            self.submit_whiteboard_form(ed);
             return;
         }
         let text = self.prompt.text().trim().to_string();
@@ -887,6 +898,14 @@ impl ChatBuffer {
                                 let scale = if report.is_some() { report_scale } else { 1.0 };
                                 if let Some(sh) = report.and_then(|_| shaped_report(text)) {
                                     for l in report_lines(&sh, t, &m, self.text_w, report_bg.unwrap_or(t.bg_alt), measure, scale, diagrams) {
+                                        push(&mut out, &mut owner, l, Some(ei));
+                                    }
+                                    continue;
+                                }
+                                if report.is_none()
+                                    && let Some(turn) = crate::chat_whiteboard::parse_turn(text)
+                                {
+                                    for l in whiteboard_lines(&turn, t, &m, self.text_w, measure, diagrams) {
                                         push(&mut out, &mut owner, l, Some(ei));
                                     }
                                     continue;
@@ -1709,6 +1728,13 @@ fn report_entries(entries: &[Entry], running: bool, min_words: usize) -> HashMap
     let mut last: Option<usize> = None;
     let mut finish = |last: &mut Option<usize>| {
         if let Some(i) = last.take() {
+            // Whiteboard Defense turns render with their own cards, not as task reports.
+            let is_whiteboard = matches!(&entries[i], Entry::Assistant { blocks, .. } if blocks.iter().any(|b| {
+                matches!(b, AssistantContent::Text { text, .. } if crate::chat_whiteboard::parse_turn(text).is_some())
+            }));
+            if is_whiteboard {
+                return;
+            }
             let n = words(&entries[i]);
             if n >= min_words || matches!(&entries[i], Entry::Assistant { blocks, .. } if blocks.iter().any(|b| {
                 matches!(b, AssistantContent::Text { text, .. } if shaped_report(text).is_some())
@@ -1929,6 +1955,148 @@ fn report_lines(sh: &Shaped, t: &crate::theme::Theme, m: &Measure, avail: f32, s
             l.rule_below = Some(edge);
         }
     }
+    out
+}
+
+/// A Whiteboard Defense turn (verdict on the previous answer, the next question, or the final
+/// defense summary), drawn as distinct cards and pills in the transcript.
+fn whiteboard_lines(turn: &crate::chat_whiteboard::Turn, t: &crate::theme::Theme, m: &Measure, avail: f32, measure: Option<f32>, diagrams: Option<usize>) -> Vec<StyledLine> {
+    use crate::chat_whiteboard::{Outcome, Verdict};
+    let k = m.scale();
+    let mut out = Vec::new();
+    let prose = |l: &mut StyledLine| {
+        if is_prose(l) {
+            l.measure = measure;
+        }
+    };
+
+    if let Some(a) = &turn.assessment {
+        let bar = match a.verdict {
+            Verdict::Solid => t.green,
+            Verdict::Partial | Verdict::Gap => t.yellow,
+            Verdict::Misaligned => t.red,
+            Verdict::Explained => t.border,
+        };
+        let (word, badge_face) = a.verdict.badge();
+        let bg = crate::themes::mix(t.bg_elevated, bar, if t.dark { 0.06 } else { 0.08 });
+        let card = Block::new(bg).border(t.border).bar(bar);
+        let inset = 14.0 * k;
+        let mut head = format!(" {word} ");
+        let badge_end = head.len();
+        let mut spans = vec![(0..badge_end, badge_face)];
+        let mut links = Vec::new();
+        if !a.note.is_empty() {
+            head.push_str("  ");
+            let off = head.len();
+            let (nt, ns, nl) = inline_parts(&a.note);
+            head.push_str(&nt);
+            spans.extend(ns.into_iter().map(|(r, f)| (r.start + off..r.end + off, f)));
+            links.extend(nl.into_iter().map(|(r, to)| (r.start + off..r.end + off, to)));
+        }
+        let mut l = StyledLine::new(head, Face::AssistantText).spans(spans).links(links).block(card.nth(0, 1)).indent(inset).gap(10.0 * k).pad(9.0 * k, 9.0 * k);
+        l.measure = measure;
+        out.push(l);
+    }
+
+    if !turn.extra.is_empty() {
+        for mut l in markdown_lines(&turn.extra, t, m, avail, diagrams) {
+            prose(&mut l);
+            out.push(l);
+        }
+    }
+
+    if let Some(q) = &turn.question {
+        let inset = 16.0 * k;
+        let bg = crate::themes::mix(t.bg_elevated, t.accent, if t.dark { 0.05 } else { 0.06 });
+        let card = Block::new(bg).border(t.border).bar(t.accent);
+        let mut label = String::from(" WHITEBOARD ");
+        let badge_end = label.len();
+        let progress = if q.total > 0 { format!("  {}/{}  ·  {}", q.index, q.total, q.topic) } else { format!("  {}  ·  {}", q.index, q.topic) };
+        let topic_start = label.len();
+        label.push_str(&progress);
+        let mut lines = Vec::new();
+        lines.push(StyledLine::new(label, Face::Label).spans(vec![(0..badge_end, Face::Accent), (topic_start..topic_start + progress.len(), Face::Meta)]));
+        for mut l in markdown_lines(&q.body, t, m, avail - inset, diagrams) {
+            prose(&mut l);
+            lines.push(l);
+        }
+        let n = lines.len();
+        for (i, l) in lines.iter_mut().enumerate() {
+            l.block = Some(card.nth(i, n));
+            l.indent += inset;
+            if i == 0 {
+                l.gap_above = 12.0 * k;
+                l.pad_top += 10.0 * k;
+                l.pad_bottom += 4.0 * k;
+            }
+            if i + 1 == n {
+                l.pad_bottom += 12.0 * k;
+            }
+        }
+        out.extend(lines);
+    }
+
+    if let Some(s) = &turn.summary {
+        let inset = 16.0 * k;
+        let bar = match s.outcome {
+            Outcome::Ready => t.green,
+            Outcome::NeedsReview => t.yellow,
+            Outcome::ChangesWanted => t.red,
+        };
+        let (word, badge_face) = s.outcome.badge();
+        let bg = crate::themes::mix(t.bg_elevated, bar, if t.dark { 0.05 } else { 0.06 });
+        let card = Block::new(bg).border(t.border).bar(bar);
+        let mut label = format!(" {word} ");
+        let badge_end = label.len();
+        let title_start = label.len() + 3;
+        label.push_str("   Whiteboard Defense");
+        let mut lines = Vec::new();
+        lines.push(StyledLine::new(label, Face::Label).spans(vec![(0..badge_end, badge_face), (title_start..title_start + "Whiteboard Defense".len(), Face::Accent)]));
+        if !s.headline.is_empty() {
+            let (ht, hs, hl) = inline_parts(&s.headline);
+            let mut l = StyledLine::new(ht, Face::Heading).spans(hs).links(hl).gap(6.0 * k).pad(0.0, 4.0 * k);
+            l.measure = measure;
+            lines.push(l);
+        }
+        for (title, body) in &s.sections {
+            let kind = title.to_lowercase();
+            let changes = kind == "changes wanted";
+            let mut h = StyledLine::new(title.clone(), Face::Heading).gap(14.0 * k).pad(0.0, 2.0 * k);
+            if changes {
+                let at = h.text.len();
+                h.text.push_str("  ·  misalignments");
+                h.spans.push((at..h.text.len(), Face::Error));
+            }
+            h.measure = measure;
+            lines.push(h);
+            for mut l in markdown_lines(body, t, m, avail - inset, diagrams) {
+                prose(&mut l);
+                if kind == "covered"
+                    && l.marker.is_some()
+                    && let Some((mark, face)) = crate::chat_whiteboard::verdict_mark(&l.text)
+                {
+                    l.marker = Some((mark.to_string(), face));
+                } else if changes && l.marker.is_some() {
+                    l.marker = Some(("✗".to_string(), Face::ToolError));
+                }
+                lines.push(l);
+            }
+        }
+        let n = lines.len();
+        for (i, l) in lines.iter_mut().enumerate() {
+            l.block = Some(card.nth(i, n));
+            l.indent += inset;
+            if i == 0 {
+                l.gap_above = 14.0 * k;
+                l.pad_top += 12.0 * k;
+            }
+            if i + 1 == n {
+                l.pad_bottom += 12.0 * k;
+            }
+        }
+        out.extend(lines);
+    }
+
     out
 }
 
@@ -2868,12 +3036,26 @@ enum ReviewAct {
     ChallengeModel,
     ChallengeThinking,
     ChallengeRemember,
+    WhiteboardSubmit,
+    WhiteboardCancel,
+    WhiteboardMode,
+    WhiteboardQuestions,
+    WhiteboardExaminer,
+    WhiteboardModel,
+    WhiteboardExplain,
+    WhiteboardSkip,
+    WhiteboardChange,
+    WhiteboardEnd,
+    WhiteboardCancelActive,
 }
 
-/// What a report's header was asked: challenge it (again), show the challenger's chat, stop it.
+/// What a report's header was asked: challenge it (again), defend it (Whiteboard Defense),
+/// open its fresh examiner chat, show the challenger's chat, stop it.
 enum ReportAct {
     Copy(usize),
     Challenge(usize),
+    Whiteboard(usize),
+    OpenWhiteboard(String),
     OpenChat(String),
     Stop(String),
 }
@@ -3119,6 +3301,9 @@ impl ChatBuffer {
             self.focus_comment(ed);
             return;
         }
+        if self.whiteboard_form.is_some() {
+            self.cancel_whiteboard_form();
+        }
         if self.commenting.is_some() {
             self.save_comment(ed);
         }
@@ -3175,6 +3360,232 @@ impl ChatBuffer {
                 ed.error(format!("{e:#}"));
             }
         });
+    }
+
+    /// Current Whiteboard Defense state for this chat (active defense, completed runs, fresh
+    /// examiners, pending changes, checkpoint nudge, PoC).
+    pub fn whiteboard_state(&self, ed: &Editor) -> crate::chat_whiteboard::State {
+        let enabled = ed.var_bool("chat-whiteboard");
+        let nudge = ed.var_str("chat-whiteboard-nudge").unwrap_or_else(|| "auto".into());
+        let threshold = ed.var("chat-whiteboard-threshold").and_then(Value::as_u64).unwrap_or(4) as usize;
+        let sensitive: Vec<String> = match ed.var("chat-whiteboard-sensitive") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
+        let reports = self.reports(ed);
+        crate::chat_whiteboard::analyze(&self.entries, &self.node.state.custom, &reports, self.running(), enabled, &nudge, threshold, &sensitive)
+    }
+
+    /// Whiteboard Defense state as scripts see it (`serpis.chat.whiteboard()`).
+    pub fn whiteboard_json(&self, ed: &Editor) -> Value {
+        let state = self.whiteboard_state(ed);
+        let text = self.prompt.text();
+        crate::chat_whiteboard::to_json(&state, self.whiteboard_form.as_ref().map(|(f, _)| (f, text.as_str())))
+    }
+
+    /// Set up a Whiteboard Defense in the composer (`entry`: the report to focus on, or None for
+    /// the latest report / whole session).
+    pub fn open_whiteboard_form(&mut self, ed: &mut Editor, entry: Option<usize>) {
+        if self.whiteboard_form.is_some() {
+            self.focus_comment(ed);
+            return;
+        }
+        if self.challenge_form.is_some() {
+            self.cancel_challenge_form();
+        }
+        if self.commenting.is_some() {
+            self.save_comment(ed);
+        }
+        let entry = entry.or_else(|| self.reports(ed).last().map(|(e, _)| *e));
+        let mode = ed.var_str("chat-whiteboard-mode").as_deref().and_then(crate::chat_whiteboard::Mode::parse).unwrap_or_default();
+        let questions = ed.var("chat-whiteboard-questions").and_then(Value::as_u64).unwrap_or(4).clamp(1, 10) as usize;
+        let model = ed.var_str("chat-whiteboard-fresh-model").filter(|m| !m.is_empty()).or_else(|| self.node.state.model.clone());
+        let stash = self.prompt.text();
+        self.prompt.set_text("");
+        self.whiteboard_form = Some((crate::chat_whiteboard::Form { entry, mode, questions, fresh: false, model }, stash));
+        self.focus_comment(ed);
+        self.dirty = true;
+    }
+
+    pub fn whiteboard_form_mut(&mut self) -> Option<&mut crate::chat_whiteboard::Form> {
+        self.whiteboard_form.as_mut().map(|(f, _)| f)
+    }
+
+    /// Drop the Whiteboard Defense being set up; the composer gets back what it had.
+    pub fn cancel_whiteboard_form(&mut self) -> bool {
+        let Some((_, stash)) = self.whiteboard_form.take() else { return false };
+        self.prompt.set_text(&stash);
+        self.prompt.move_to_end();
+        self.dirty = true;
+        true
+    }
+
+    /// Start the Whiteboard Defense set up in the composer, with what was typed as its focus.
+    pub fn submit_whiteboard_form(&mut self, ed: &mut Editor) {
+        let Some((f, stash)) = self.whiteboard_form.take() else { return };
+        let focus = self.prompt.text();
+        self.prompt.set_text(&stash);
+        self.prompt.move_to_end();
+        self.dirty = true;
+        let opts = crate::chat_whiteboard::Options { entry: f.entry, mode: Some(f.mode), questions: Some(f.questions), focus, fresh: f.fresh, model: f.model };
+        if f.fresh {
+            let Some(id) = ed.this_buffer() else { return };
+            ed.main_sender().send(move |ed| {
+                if let Err(e) = crate::chat_whiteboard::start_fresh(ed, id, opts) {
+                    ed.error(format!("{e:#}"));
+                }
+            });
+            return;
+        }
+        self.start_whiteboard(ed, opts);
+    }
+
+    /// Start a Whiteboard Defense now in this chat.
+    pub fn start_whiteboard(&mut self, ed: &mut Editor, mut opts: crate::chat_whiteboard::Options) {
+        if opts.entry.is_none() {
+            opts.entry = self.reports(ed).last().map(|(e, _)| *e);
+        }
+        let mode = opts.mode.or_else(|| ed.var_str("chat-whiteboard-mode").as_deref().and_then(crate::chat_whiteboard::Mode::parse)).unwrap_or_default();
+        let questions = opts.questions.unwrap_or_else(|| ed.var("chat-whiteboard-questions").and_then(Value::as_u64).unwrap_or(4) as usize).clamp(1, 10);
+        opts.mode = Some(mode);
+        opts.questions = Some(questions);
+        let opening = opts.entry.and_then(|e| self.report_text(e)).map(|t| crate::chat_review::opening_of(&t));
+        let skill = ed.var_str("chat-whiteboard-skill").filter(|s| !s.is_empty()).unwrap_or_else(|| "whiteboard".into());
+        let prompt = crate::chat_whiteboard::start_prompt(&skill, &opts, opening.as_deref());
+        self.append_entry(
+            crate::chat_whiteboard::ENTRY,
+            serde_json::json!({
+                "kind": "started",
+                "at": self.entries.len(),
+                "entry": opts.entry,
+                "mode": mode.as_str(),
+                "questions": questions,
+            }),
+        );
+        self.submit(ed, prompt, false);
+        let chat = self.chat_id();
+        let entry = opts.entry.map(|e| e + 1);
+        ed.main_sender().send(move |ed| {
+            ed.run_hook("chat-whiteboard-started", &serde_json::json!({"chat": chat, "entry": entry, "mode": mode.as_str(), "questions": questions}));
+        });
+        self.dirty = true;
+    }
+
+    /// During an active Whiteboard Defense, ask the agent to explain this question and move on.
+    pub fn whiteboard_explain(&mut self, ed: &mut Editor) {
+        let st = self.whiteboard_state(ed);
+        let Some(active) = st.active else {
+            ed.message("No Whiteboard Defense is active here");
+            return;
+        };
+        let prompt = crate::chat_whiteboard::explain_prompt(active.current.as_ref());
+        self.submit(ed, prompt, false);
+    }
+
+    /// During an active Whiteboard Defense, skip this question and move on.
+    pub fn whiteboard_skip(&mut self, ed: &mut Editor) {
+        let st = self.whiteboard_state(ed);
+        let Some(active) = st.active else {
+            ed.message("No Whiteboard Defense is active here");
+            return;
+        };
+        let prompt = crate::chat_whiteboard::skip_prompt(active.current.as_ref());
+        self.submit(ed, prompt, false);
+    }
+
+    /// During an active Whiteboard Defense, ask the agent to change code for a misalignment.
+    pub fn whiteboard_change(&mut self, ed: &mut Editor, note: &str) {
+        let st = self.whiteboard_state(ed);
+        if st.active.is_none() {
+            ed.message("No Whiteboard Defense is active here");
+            return;
+        }
+        let extra = if note.trim().is_empty() {
+            let typed = self.prompt.text();
+            self.prompt.clear();
+            typed
+        } else {
+            note.to_string()
+        };
+        let prompt = crate::chat_whiteboard::change_prompt(&extra);
+        self.submit(ed, prompt, false);
+    }
+
+    /// End the active Whiteboard Defense early and ask for its wrap-up summary.
+    pub fn whiteboard_end(&mut self, ed: &mut Editor) {
+        let st = self.whiteboard_state(ed);
+        if st.active.is_none() {
+            ed.message("No Whiteboard Defense is active here");
+            return;
+        }
+        let prompt = crate::chat_whiteboard::end_prompt();
+        self.submit(ed, prompt, false);
+    }
+
+    /// Close the active Whiteboard Defense bar locally without sending a message.
+    pub fn whiteboard_cancel_active(&mut self, ed: &mut Editor) {
+        let st = self.whiteboard_state(ed);
+        if st.active.is_none() {
+            ed.message("No Whiteboard Defense is active here");
+            return;
+        }
+        self.append_entry(crate::chat_whiteboard::ENTRY, serde_json::json!({"kind": "ended", "at": self.entries.len()}));
+        ed.message("Closed Whiteboard Defense");
+        self.dirty = true;
+    }
+
+    /// Apply the `## Changes wanted` items from the latest finished Whiteboard Defense (in this
+    /// chat, or sent back to the author chat for a fresh examiner).
+    pub fn whiteboard_apply_changes(&mut self, ed: &mut Editor) {
+        let st = self.whiteboard_state(ed);
+        let Some(pending) = st.pending_changes else {
+            ed.message("No pending changes from a Whiteboard Defense");
+            return;
+        };
+        self.append_entry(crate::chat_whiteboard::ENTRY, serde_json::json!({"kind": "applied_changes", "summary_entry": pending.summary_entry}));
+        self.dirty = true;
+        if let Some(author) = pending.author_chat {
+            let items = pending.items;
+            ed.main_sender().send(move |ed| {
+                if let Err(e) = crate::chat_whiteboard::send_changes_to_author(ed, &author, &items) {
+                    ed.error(format!("{e:#}"));
+                }
+            });
+            return;
+        }
+        let prompt = crate::chat_whiteboard::apply_changes_prompt(&pending.items);
+        self.submit(ed, prompt, false);
+    }
+
+    /// Dismiss the pending `## Changes wanted` bar from the latest Whiteboard Defense.
+    pub fn whiteboard_dismiss_changes(&mut self, ed: &mut Editor) {
+        let st = self.whiteboard_state(ed);
+        if let Some(pending) = st.pending_changes {
+            self.append_entry(crate::chat_whiteboard::ENTRY, serde_json::json!({"kind": "dismiss_changes", "summary_entry": pending.summary_entry}));
+            self.dirty = true;
+        }
+    }
+
+    /// Dismiss the current checkpoint nudge for its report.
+    pub fn whiteboard_dismiss_nudge(&mut self, ed: &mut Editor) {
+        let st = self.whiteboard_state(ed);
+        if let Some(n) = st.nudge {
+            self.append_entry(crate::chat_whiteboard::ENTRY, serde_json::json!({"kind": "dismiss", "entry": n.entry}));
+            self.dirty = true;
+        }
+    }
+
+    /// Mark or unmark this chat as PoC / experiment mode (silences whiteboard nudges).
+    pub fn whiteboard_toggle_poc(&mut self, ed: &mut Editor, set: Option<bool>) {
+        let st = self.whiteboard_state(ed);
+        let on = set.unwrap_or(!st.poc);
+        self.append_entry(crate::chat_whiteboard::ENTRY, serde_json::json!({"kind": "poc", "on": on}));
+        ed.message(if on {
+            "PoC mode on: Whiteboard Defense nudges are silenced for this chat"
+        } else {
+            "PoC mode off: Whiteboard Defense nudges are active again for this chat"
+        });
+        self.dirty = true;
     }
 
     fn review_machine(&self) -> Option<String> {
@@ -3941,12 +4352,130 @@ impl ChatBuffer {
         act
     }
 
+    /// The composer's header while a Whiteboard Defense is set up: mode (Defense / Socratic),
+    /// question count, examiner (In this chat / Fresh agent + model), Cancel and Defend.
+    fn draw_whiteboard_form(&self, ui: &mut egui::Ui, painter: &egui::Painter, area: Rect, theme: &crate::theme::Theme, k: f32, rects: &mut Vec<(&'static str, Rect)>) -> Option<ReviewAct> {
+        let (f, _) = self.whiteboard_form.as_ref()?;
+        let small = egui::FontId::proportional(theme.font_size - 2.0);
+        let mut act = None;
+        let button = |ui: &mut egui::Ui, r: Rect, label: &str, main: bool, key: &'static str, rects: &mut Vec<(&'static str, Rect)>| -> bool {
+            let resp = ui.interact(r, ui.scope_id().with(("whiteboard-form", key)), egui::Sense::click());
+            rects.push((key, r));
+            let bg = if main { theme.accent } else if resp.hovered() { crate::chrome::hover_bg(theme) } else { theme.chip() };
+            painter.rect_filled(r, 6.0 * k, bg);
+            let fg = if main { crate::chrome::on(theme.accent, theme) } else { theme.fg };
+            painter.text(r.center(), egui::Align2::CENTER_CENTER, label, small.clone(), fg);
+            resp.clicked()
+        };
+        let w = |label: &str| crate::chrome::text_width(painter, label, small.clone()) + 20.0 * k;
+        let cy = area.top() + 11.0 * k;
+        let go = Rect::from_min_max(egui::pos2(area.right() - w("Defend"), cy - 11.0 * k), egui::pos2(area.right(), cy + 11.0 * k));
+        let cancel = Rect::from_min_max(egui::pos2(go.left() - 6.0 * k - w("Cancel"), go.top()), egui::pos2(go.left() - 6.0 * k, go.bottom()));
+        if button(ui, go, "Defend", true, "w-submit", rects) {
+            act = Some(ReviewAct::WhiteboardSubmit);
+        }
+        if button(ui, cancel, "Cancel", false, "w-cancel", rects) {
+            act = Some(ReviewAct::WhiteboardCancel);
+        }
+        let kw = crate::chrome::text(painter, egui::pos2(area.left(), cy), "Whiteboard", small.clone(), theme.accent, 110.0 * k);
+        crate::chrome::text(painter, egui::pos2(area.left() + kw + 8.0 * k, cy), "defense: test tradeoffs, failure modes and assumptions", small.clone(), theme.fg_dim, (cancel.left() - area.left() - kw - 16.0 * k).max(0.0));
+        let cy = area.top() + 40.0 * k;
+        let mode_label = format!("Mode · {}  ▾", f.mode.label());
+        let q_label = format!("{} question{}  ▾", f.questions, if f.questions == 1 { "" } else { "s" });
+        let mr = Rect::from_min_size(egui::pos2(area.left(), cy - 11.0 * k), egui::vec2(w(&mode_label), 22.0 * k));
+        if button(ui, mr, &mode_label, false, "w-mode", rects) {
+            act = Some(ReviewAct::WhiteboardMode);
+        }
+        let qr = Rect::from_min_size(egui::pos2(mr.right() + 6.0 * k, cy - 11.0 * k), egui::vec2(w(&q_label), 22.0 * k));
+        if button(ui, qr, &q_label, false, "w-questions", rects) {
+            act = Some(ReviewAct::WhiteboardQuestions);
+        }
+        let mut x = qr.right() + 6.0 * k;
+        if self.node.local() {
+            let ex_label = if f.fresh { "Fresh agent  ▾" } else { "In this chat  ▾" };
+            let er = Rect::from_min_size(egui::pos2(x, cy - 11.0 * k), egui::vec2(w(ex_label), 22.0 * k));
+            if button(ui, er, ex_label, false, "w-examiner", rects) {
+                act = Some(ReviewAct::WhiteboardExaminer);
+            }
+            x = er.right() + 6.0 * k;
+            if f.fresh {
+                let model = f.model.as_deref().map(|m| short_model(m.rsplit('/').next().unwrap_or(m)).to_string()).unwrap_or_else(|| "the chat's model".into());
+                let m_label = format!("◆ {model}  ▾");
+                let mw = w(&m_label).min((area.right() - x).max(0.0));
+                if mw >= 60.0 * k {
+                    let modr = Rect::from_min_size(egui::pos2(x, cy - 11.0 * k), egui::vec2(mw, 22.0 * k));
+                    if button(ui, modr, &m_label, false, "w-model", rects) {
+                        act = Some(ReviewAct::WhiteboardModel);
+                    }
+                }
+            }
+        }
+        let facts = if f.fresh {
+            "Fresh read-only examiner chat (grounds in git diff; another vendor avoids author blind spots)  ·  M-v model"
+        } else {
+            "Runs in this chat (keeps prompt cache warm, grounds in git diff)  ·  M-m mode  ·  M-q count  ·  M-e fresh"
+        };
+        crate::chrome::text(painter, egui::pos2(area.left(), area.top() + 66.0 * k), facts, egui::FontId::proportional(theme.font_size - 3.0), theme.fg_faint, area.width());
+        act
+    }
+
+    /// The composer's header while a Whiteboard Defense is active: current question progress and
+    /// quick actions (Explain, Skip, Change code on misalignment, End, × close).
+    fn draw_whiteboard_active(&self, ui: &mut egui::Ui, painter: &egui::Painter, area: Rect, theme: &crate::theme::Theme, k: f32, active: &crate::chat_whiteboard::Active, rects: &mut Vec<(&'static str, Rect)>) -> Option<ReviewAct> {
+        let small = egui::FontId::proportional(theme.font_size - 2.0);
+        let mut act = None;
+        let row = Rect::from_min_size(area.min, egui::vec2(area.width(), 30.0 * k));
+        painter.rect_filled(row, 7.0 * k, theme.bg_alt);
+        let misaligned = active.last_assessment.as_ref().is_some_and(|a| a.verdict == crate::chat_whiteboard::Verdict::Misaligned);
+        let border = if misaligned { crate::chrome::tint(theme.red, 0.7) } else { crate::chrome::tint(theme.accent, 0.5) };
+        painter.rect_stroke(row, 7.0 * k, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        let cy = row.center().y;
+        let w = |label: &str| crate::chrome::text_width(painter, label, small.clone()) + 18.0 * k;
+        let mut right = row.right() - 4.0 * k;
+        let mut btn = |ui: &mut egui::Ui, label: &str, tip: &str, accent: Option<Color32>, key: &'static str, a: ReviewAct| {
+            let bw = w(label);
+            let r = Rect::from_min_max(egui::pos2(right - bw, cy - 11.0 * k), egui::pos2(right, cy + 11.0 * k));
+            let resp = ui.interact(r, ui.scope_id().with(("wb-active", key)), egui::Sense::click()).on_hover_text(tip);
+            rects.push((key, r));
+            let (bg, fg) = match accent {
+                Some(c) => (if resp.hovered() { c.gamma_multiply(1.15) } else { c }, crate::chrome::on(c, theme)),
+                None => (if resp.hovered() { crate::chrome::hover_bg(theme) } else { theme.chip() }, theme.fg),
+            };
+            painter.rect_filled(r, 6.0 * k, bg);
+            painter.text(r.center(), egui::Align2::CENTER_CENTER, label, small.clone(), fg);
+            if resp.clicked() {
+                act = Some(a);
+            }
+            right = r.left() - 4.0 * k;
+        };
+        btn(ui, "×", "Close the Whiteboard Defense bar immediately without sending a message (chat-whiteboard-cancel)", None, "w-cancel-active", ReviewAct::WhiteboardCancelActive);
+        if !self.running() {
+            btn(ui, "End", "End the Whiteboard Defense now and get the summary (chat-whiteboard-end)", None, "w-end", ReviewAct::WhiteboardEnd);
+            btn(ui, "Skip", "Skip this question and move to the next (chat-whiteboard-skip)", None, "w-skip", ReviewAct::WhiteboardSkip);
+            btn(ui, "Explain", "Have the agent explain this clearly and move on (chat-whiteboard-explain)", None, "w-explain", ReviewAct::WhiteboardExplain);
+            if misaligned {
+                btn(ui, "Change code", "The code doesn't match what you expected: ask the agent to change it (chat-whiteboard-change)", Some(theme.red), "w-change", ReviewAct::WhiteboardChange);
+            }
+        }
+        let kw = crate::chrome::text(painter, egui::pos2(row.left() + 10.0 * k, cy), "Whiteboard", small.clone(), theme.accent, 100.0 * k);
+        let status = match &active.current {
+            Some(q) => {
+                let n = if q.total > 0 { format!("{}/{}", q.index, q.total) } else { format!("{}", q.index) };
+                format!("Q{n} · {} · {}", q.topic, active.mode.label())
+            }
+            None if self.running() => "Preparing question…".into(),
+            None => format!("Active · {}", active.mode.label()),
+        };
+        crate::chrome::text(painter, egui::pos2(row.left() + 18.0 * k + kw, cy), &status, small.clone(), theme.fg_dim, (right - row.left() - kw - 24.0 * k).max(0.0));
+        act
+    }
+
     /// On each report's header line, at the right: Copy (chat-report-copy), then Challenge, or
-    /// how its challenge goes (with Open chat and Stop, or Again once done). Over a claim that
-    /// held, a "held" mark after it.
+    /// how its challenge goes (with Open chat and Stop, or Again once done), and Defend
+    /// (chat-whiteboard). Over a claim that held, a "held" mark after it.
     #[allow(clippy::too_many_arguments)]
-    fn draw_report_actions(&self, ui: &mut egui::Ui, area: Rect, theme: &crate::theme::Theme, k: f32, runs: &[(crate::chat_challenge::Run, bool)], enabled: bool, copy: bool, now: u64, rects: &mut Vec<(&'static str, Rect)>) -> Option<ReportAct> {
-        if !enabled && !copy && runs.is_empty() {
+    fn draw_report_actions(&self, ui: &mut egui::Ui, area: Rect, theme: &crate::theme::Theme, k: f32, runs: &[(crate::chat_challenge::Run, bool)], enabled: bool, wb_enabled: bool, wb: &crate::chat_whiteboard::State, copy: bool, now: u64, rects: &mut Vec<(&'static str, Rect)>) -> Option<ReportAct> {
+        if !enabled && !wb_enabled && !copy && runs.is_empty() {
             return None;
         }
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, ui.scope_id().with("chat-report-actions"))).with_clip_rect(area);
@@ -3989,19 +4518,19 @@ impl ChatBuffer {
             }
             let run = runs.iter().rev().find(|(r, _)| r.entry == *entry);
             // Buttons, right to left, then what to say before them.
-            let mut buttons: Vec<(&str, bool, ReportAct, &'static str)> = Vec::new();
+            let mut buttons: Vec<(String, bool, ReportAct, &'static str)> = Vec::new();
             // What to say, longest first: the first that fits is shown (a spinner alone, at least,
             // while it runs).
             let mut say: Vec<String> = Vec::new();
             let mut color = theme.accent;
             let mut spinning = false;
             match run {
-                None if enabled && !self.running() => buttons.push(("Challenge", true, ReportAct::Challenge(*entry), "report-challenge")),
-                None => continue,
+                None if enabled && !self.running() => buttons.push(("Challenge".into(), true, ReportAct::Challenge(*entry), "report-challenge")),
+                None => {}
                 Some((r, open)) if r.ended.is_none() => {
-                    buttons.push(("Stop", false, ReportAct::Stop(r.id.clone()), "report-challenge-stop"));
+                    buttons.push(("Stop".into(), false, ReportAct::Stop(r.id.clone()), "report-challenge-stop"));
                     if *open {
-                        buttons.push(("Open chat", false, ReportAct::OpenChat(r.id.clone()), "report-challenge-open"));
+                        buttons.push(("Open chat".into(), false, ReportAct::OpenChat(r.id.clone()), "report-challenge-open"));
                     }
                     let secs = now.saturating_sub(r.started);
                     let model = r.model.as_deref().map(|m| short_model(m.rsplit('/').next().unwrap_or(m)).to_string()).unwrap_or_default();
@@ -4015,10 +4544,10 @@ impl ChatBuffer {
                 }
                 Some((r, open)) => {
                     if enabled && !self.running() {
-                        buttons.push(("Again", false, ReportAct::Challenge(*entry), "report-challenge-again"));
+                        buttons.push(("Again".into(), false, ReportAct::Challenge(*entry), "report-challenge-again"));
                     }
                     if *open {
-                        buttons.push(("Open chat", false, ReportAct::OpenChat(r.id.clone()), "report-challenge-open"));
+                        buttons.push(("Open chat".into(), false, ReportAct::OpenChat(r.id.clone()), "report-challenge-open"));
                     }
                     let held = if r.held.is_empty() { String::new() } else { format!("  ·  {} held", r.held.len()) };
                     let plural = if r.findings == 1 { "" } else { "s" };
@@ -4029,18 +4558,42 @@ impl ChatBuffer {
                     };
                 }
             }
+            // Defend (Whiteboard Defense): sits to the left of Challenge when enabled and idle
+            // (dropped first if the header is too narrow).
+            let wb_button = if wb_enabled && !self.running() {
+                if let Some(outcome) = wb.outcome_for(*entry) {
+                    Some((format!("Defended · {}", outcome.label()), false, ReportAct::Whiteboard(*entry), "report-whiteboard"))
+                } else if let Some(fresh) = wb.fresh_for(*entry) {
+                    Some(("Open defense".into(), false, ReportAct::OpenWhiteboard(fresh.examiner.clone()), "report-whiteboard-open"))
+                } else if wb.active.as_ref().is_some_and(|a| a.entry == Some(*entry)) {
+                    None
+                } else {
+                    Some(("Defend".into(), false, ReportAct::Whiteboard(*entry), "report-whiteboard"))
+                }
+            } else {
+                None
+            };
+            if let Some(b) = wb_button {
+                let with_wb: f32 = buttons.iter().map(|(l, ..)| w(l) + 6.0 * k).sum::<f32>() + w(&b.0) + 6.0 * k;
+                if col_right - with_wb >= text_end + 12.0 * k {
+                    buttons.push(b);
+                }
+            }
+            if buttons.is_empty() && say.is_empty() && !spinning {
+                continue;
+            }
             let total: f32 = buttons.iter().map(|(l, ..)| w(l) + 6.0 * k).sum();
             if col_right - total < text_end + 12.0 * k {
                 continue;
             }
             let mut right = col_right;
             for (label, main, a, key) in buttons {
-                let r = Rect::from_min_max(egui::pos2(right - w(label), cy - 11.0 * k), egui::pos2(right, cy + 11.0 * k));
+                let r = Rect::from_min_max(egui::pos2(right - w(&label), cy - 11.0 * k), egui::pos2(right, cy + 11.0 * k));
                 let resp = ui.interact(r, ui.scope_id().with(("report-action", n, key)), egui::Sense::click());
                 rects.push((key, r));
                 let bg = if main { if resp.hovered() { theme.accent.gamma_multiply(1.15) } else { theme.accent } } else if resp.hovered() { crate::chrome::hover_bg(theme) } else { theme.chip() };
                 painter.rect_filled(r, 6.0 * k, bg);
-                painter.text(r.center(), egui::Align2::CENTER_CENTER, label, small.clone(), if main { crate::chrome::on(theme.accent, theme) } else { theme.fg });
+                painter.text(r.center(), egui::Align2::CENTER_CENTER, &label, small.clone(), if main { crate::chrome::on(theme.accent, theme) } else { theme.fg });
                 if resp.clicked() {
                     act = Some(a);
                 }
@@ -4098,14 +4651,18 @@ impl ChatBuffer {
         }
     }
 
-    /// Height of the composer's header: the comment being written, or the review's row.
-    fn review_header_h(&self, k: f32) -> f32 {
-        if self.challenge_form.is_some() {
+    /// Height of the composer's header: a setup form, a comment being written, an active
+    /// Whiteboard Defense bar, or the review's row.
+    fn review_header_h(&self, k: f32, wb_active: bool) -> f32 {
+        if self.challenge_form.is_some() || self.whiteboard_form.is_some() {
             return 86.0 * k;
         }
         if let Some((w, _)) = &self.commenting {
             let quote_lines = w.quote.lines().count().clamp(1, 2) as f32;
             return (12.0 + 24.0 + quote_lines * 19.0 + 8.0) * k;
+        }
+        if wb_active {
+            return 40.0 * k;
         }
         let drafts = self.review.drafts().len();
         if drafts == 0 {
@@ -4235,14 +4792,42 @@ impl Buffer for ChatBuffer {
         let thumb_h = (56.0 * k).round();
         let att_h = if self.attachments.is_empty() { 0.0 } else { thumb_h + 14.0 * k };
         let left = rect.center().x - col_w / 2.0;
-        // Above the text: the comment being written, or the review waiting to be sent.
-        let review_h = self.review_header_h(k);
+        // Whiteboard Defense state (active defense, completed outcomes, fresh runs, pending
+        // changes, checkpoint nudge, PoC).
+        let wb = self.whiteboard_state(ed);
+        if wb.completed.len() > self.whiteboard_done_notified {
+            let newly: Vec<_> = wb.completed[self.whiteboard_done_notified..].to_vec();
+            self.whiteboard_done_notified = wb.completed.len();
+            let chat_id = self.chat_id();
+            let source_chat = wb.source.as_ref().map(|s| s.chat.clone());
+            ed.main_sender().send(move |ed| {
+                for done in newly {
+                    if let Some(src) = &source_chat {
+                        crate::chat_whiteboard::notify_source_done(ed, src, &chat_id, done.outcome);
+                    }
+                    let payload = serde_json::json!({
+                        "chat": chat_id,
+                        "entry": done.report_entry.map(|e| e + 1),
+                        "outcome": done.outcome.name(),
+                        "verdicts": done.verdicts.iter().map(|(t, v)| serde_json::json!({"topic": t, "verdict": v.name()})).collect::<Vec<_>>(),
+                        "changes_wanted": done.changes_wanted,
+                    });
+                    ed.run_hook("chat-whiteboard-finished", &payload);
+                }
+            });
+        }
+        // Above the text: setup form, comment being written, active defense bar, or waiting review.
+        let review_h = self.review_header_h(k, wb.active.is_some());
         let card = Rect::from_min_max(egui::pos2(left, rect.bottom() - 14.0 * k - text_h - toolbar_h - att_h - review_h), egui::pos2(left + col_w, rect.bottom() - 14.0 * k));
         // A tool call waiting for the person: a bar above the composer to answer it.
         let waiting = self.waiting();
         // Else stopped at a usage limit: a bar that says until when, and what happens then.
         let held = if waiting.is_none() { self.held_at_limit() } else { None };
-        let barred = waiting.is_some() || held.is_some();
+        // Else actionable `## Changes wanted` from a finished Whiteboard Defense.
+        let wb_changes = if waiting.is_none() && held.is_none() && self.whiteboard_form.is_none() && self.challenge_form.is_none() { wb.pending_changes.clone() } else { None };
+        // Else a non-blocking Whiteboard Defense checkpoint nudge.
+        let wb_nudge = if waiting.is_none() && held.is_none() && wb_changes.is_none() && self.whiteboard_form.is_none() && self.challenge_form.is_none() { wb.nudge.clone() } else { None };
+        let barred = waiting.is_some() || held.is_some() || wb_changes.is_some() || wb_nudge.is_some();
         let ask_h = if barred { (40.0 * k).round() } else { 0.0 };
         let ask_bar = Rect::from_min_max(egui::pos2(left, card.top() - 8.0 * k - ask_h), egui::pos2(left + col_w, card.top() - 8.0 * k));
         let transcript_rect = Rect::from_min_max(rect.min, egui::pos2(rect.right(), card.top() - 6.0 * k - if barred { ask_h + 8.0 * k } else { 0.0 }));
@@ -4300,10 +4885,11 @@ impl Buffer for ChatBuffer {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         let enabled = ed.var_bool("chat-report-challenge") && self.node.local();
+        let wb_enabled = ed.var_bool("chat-whiteboard");
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut action_rects = Vec::new();
         let copy = ed.var_bool("chat-report-copy");
-        let report_act = self.draw_report_actions(ui, transcript_rect, &theme, k, &runs, enabled, copy, now, &mut action_rects);
+        let report_act = self.draw_report_actions(ui, transcript_rect, &theme, k, &runs, enabled, wb_enabled, &wb, copy, now, &mut action_rects);
         for (name, r) in action_rects {
             ed.debug_rects.insert(name.into(), r);
         }
@@ -4313,6 +4899,12 @@ impl Buffer for ChatBuffer {
                 self.report_copied = Some((entry, ui.ctx().input(|i| i.time)));
             }
             Some(ReportAct::Challenge(entry)) => self.open_challenge_form(ed, Some(entry)),
+            Some(ReportAct::Whiteboard(entry)) => self.open_whiteboard_form(ed, Some(entry)),
+            Some(ReportAct::OpenWhiteboard(examiner)) => ed.main_sender().send(move |ed| {
+                if let Err(e) = crate::chat_whiteboard::open_examiner(ed, &examiner) {
+                    ed.error(format!("{e:#}"));
+                }
+            }),
             Some(ReportAct::OpenChat(id)) => ed.main_sender().send(move |ed| {
                 if let Err(e) = crate::chat_challenge::open(ed, &id) {
                     ed.error(format!("{e:#}"));
@@ -4402,11 +4994,48 @@ impl Buffer for ChatBuffer {
             let removed = if ttl == 0 { "worktree kept".to_string() } else { format!("worktree removed {} min after", ttl.div_ceil(60)) };
             format!("Runs in a new worktree of this checkout, its uncommitted work copied in  ·  {runs}  ·  {removed}")
         };
+        let header_area = Rect::from_min_max(egui::pos2(card.left() + 12.0 * k, card.top() + att_h + 8.0 * k), egui::pos2(card.right() - 12.0 * k, card.top() + att_h + review_h));
         let review_act = if self.challenge_form.is_some() {
-            self.draw_challenge_form(ui, &painter, Rect::from_min_max(egui::pos2(card.left() + 12.0 * k, card.top() + att_h + 8.0 * k), egui::pos2(card.right() - 12.0 * k, card.top() + att_h + review_h)), &theme, k, &mut header_rects, &facts)
-        } else if review_h > 0.0 { self.draw_review_header(ui, &painter, Rect::from_min_max(egui::pos2(card.left() + 12.0 * k, card.top() + att_h + 8.0 * k), egui::pos2(card.right() - 12.0 * k, card.top() + att_h + review_h)), &theme, k, &mut header_rects) } else { None };
+            self.draw_challenge_form(ui, &painter, header_area, &theme, k, &mut header_rects, &facts)
+        } else if self.whiteboard_form.is_some() {
+            self.draw_whiteboard_form(ui, &painter, header_area, &theme, k, &mut header_rects)
+        } else if self.commenting.is_some() {
+            self.draw_review_header(ui, &painter, header_area, &theme, k, &mut header_rects)
+        } else if let Some(active) = &wb.active {
+            self.draw_whiteboard_active(ui, &painter, header_area, &theme, k, active, &mut header_rects)
+        } else if review_h > 0.0 {
+            self.draw_review_header(ui, &painter, header_area, &theme, k, &mut header_rects)
+        } else {
+            None
+        };
         for (key, r) in header_rects {
-            ed.debug_rects.insert(match key { "c-submit" => "challenge-submit", "c-cancel" => "challenge-cancel", "c-model" => "challenge-model", "c-thinking" => "challenge-thinking", "c-remember" => "challenge-remember", "save" => "review-save", "now" => "review-send-now", "cancel" => "review-cancel", "discard" => "review-discard", _ => "review-toggle" }.into(), r);
+            ed.debug_rects.insert(
+                match key {
+                    "c-submit" => "challenge-submit",
+                    "c-cancel" => "challenge-cancel",
+                    "c-model" => "challenge-model",
+                    "c-thinking" => "challenge-thinking",
+                    "c-remember" => "challenge-remember",
+                    "w-submit" => "whiteboard-submit",
+                    "w-cancel" => "whiteboard-cancel",
+                    "w-mode" => "whiteboard-mode",
+                    "w-questions" => "whiteboard-questions",
+                    "w-examiner" => "whiteboard-examiner",
+                    "w-model" => "whiteboard-model",
+                    "w-explain" => "whiteboard-explain",
+                    "w-skip" => "whiteboard-skip",
+                    "w-change" => "whiteboard-change",
+                    "w-end" => "whiteboard-end",
+                    "w-cancel-active" => "whiteboard-cancel-active",
+                    "save" => "review-save",
+                    "now" => "review-send-now",
+                    "cancel" => "review-cancel",
+                    "discard" => "review-discard",
+                    _ => "review-toggle",
+                }
+                .into(),
+                r,
+            );
         }
         match review_act {
             Some(ReviewAct::Save) => self.save_comment(ed),
@@ -4428,12 +5057,29 @@ impl Buffer for ChatBuffer {
                     f.remember = !f.remember;
                 }
             }
+            Some(ReviewAct::WhiteboardSubmit) => self.submit_whiteboard_form(ed),
+            Some(ReviewAct::WhiteboardCancel) => {
+                self.cancel_whiteboard_form();
+            }
+            Some(ReviewAct::WhiteboardMode) => {
+                if let Some(f) = self.whiteboard_form_mut() {
+                    f.mode = f.mode.toggle();
+                }
+            }
+            Some(ReviewAct::WhiteboardQuestions) => ed.main_sender().send(|ed| ed.call("chat-whiteboard-form-questions")),
+            Some(ReviewAct::WhiteboardExaminer) => ed.main_sender().send(|ed| ed.call("chat-whiteboard-form-examiner")),
+            Some(ReviewAct::WhiteboardModel) => ed.main_sender().send(|ed| ed.call("chat-whiteboard-form-model")),
+            Some(ReviewAct::WhiteboardExplain) => self.whiteboard_explain(ed),
+            Some(ReviewAct::WhiteboardSkip) => self.whiteboard_skip(ed),
+            Some(ReviewAct::WhiteboardChange) => self.whiteboard_change(ed, ""),
+            Some(ReviewAct::WhiteboardEnd) => self.whiteboard_end(ed),
+            Some(ReviewAct::WhiteboardCancelActive) => self.whiteboard_cancel_active(ed),
             None => {}
         }
         if review_act.is_some() {
             self.focus = Focus::Prompt;
         }
-        let review_h = self.review_header_h(k).min(review_h);
+        let review_h = self.review_header_h(k, wb.active.is_some()).min(review_h);
         let text_rect = Rect::from_min_max(egui::pos2(card.left(), card.top() + att_h + review_h), egui::pos2(card.right(), card.bottom() - toolbar_h));
         let src = crate::text::PlainLines { lines: &self.prompt.doc.lines, face: Face::UserText };
         let empty = self.prompt.doc.is_empty();
@@ -4448,7 +5094,17 @@ impl Buffer for ChatBuffer {
             self.focus = Focus::Prompt;
         }
         if empty {
-            let hint = if self.challenge_form.is_some() { "Also tell the challenger (optional)…" } else if self.running() { "Steer the agent…" } else { "Ask anything…" };
+            let hint = if self.challenge_form.is_some() {
+                "Also tell the challenger (optional)…"
+            } else if self.whiteboard_form.is_some() {
+                "Focus on something specific (optional, e.g. concurrency, auth, failure modes)…"
+            } else if wb.active.is_some() && !self.running() {
+                "Answer in your own words…"
+            } else if self.running() {
+                "Steer the agent…"
+            } else {
+                "Ask anything…"
+            };
             let mut format = theme.format(Face::UserText);
             format.color = theme.fg_faint;
             let mut job = egui::text::LayoutJob::default();
@@ -4521,6 +5177,9 @@ impl Buffer for ChatBuffer {
         }
         if let Some(l) = &warning {
             after += pill_w(&format!("⚠ {}% of {}", (l.utilization.unwrap_or(0.0) * 100.0).round(), l.name()), false) + 2.0 * k;
+        }
+        if wb.poc {
+            after += pill_w("PoC", false) + 2.0 * k;
         }
         // Room is kept for the context meter too (drawn later, beside the send button), unless
         // the model wouldn't fit then.
@@ -4613,6 +5272,106 @@ impl Buffer for ChatBuffer {
             if resp.clicked() {
                 run = Some("claude-code-usage");
             }
+        }
+        // PoC / experiment mode indicator: click to turn Whiteboard Defense nudges back on.
+        if wb.poc {
+            let (pr, clicked) = pill(ui, kr.right() + 2.0 * k, "poc", "PoC", "PoC / experiment mode: Whiteboard Defense nudges are silenced for this chat. Click to turn off (chat-whiteboard-toggle-poc)", None, f32::INFINITY);
+            hits.push(("poc", pr));
+            kr = pr;
+            if clicked {
+                run = Some("chat-whiteboard-toggle-poc");
+            }
+        }
+        if let Some(pending) = &wb_changes {
+            let r = ask_bar;
+            painter.rect_filled(r, 10.0 * k, theme.bg_elevated);
+            painter.rect_stroke(r, 10.0 * k, Stroke::new(1.0, crate::chrome::tint(theme.red, 0.7)), egui::StrokeKind::Inside);
+            let cy = r.center().y;
+            let mut x = r.right() - 8.0 * k;
+            let mut act_kind = 0u8;
+            {
+                let mut cbtn = |ui: &mut egui::Ui, key: &'static str, label: &str, tip: &str, main: bool| -> bool {
+                    let w = crate::chrome::text_width(&painter, label, small.clone()) + 20.0 * k;
+                    let b = Rect::from_min_size(egui::pos2(x - w, cy - 13.0 * k), egui::vec2(w, 26.0 * k));
+                    x = b.left() - 6.0 * k;
+                    let resp = ui.interact(b, id.with(key), egui::Sense::click()).on_hover_text(tip);
+                    let (bg, fg) = if main { (theme.red, crate::chrome::on(theme.red, &theme)) } else { (if resp.hovered() { crate::chrome::hover_bg(&theme) } else { theme.chip() }, theme.fg) };
+                    painter.rect_filled(b, 8.0 * k, if main && resp.hovered() { theme.red.gamma_multiply(1.15) } else { bg });
+                    crate::chrome::text(&painter, egui::pos2(b.left() + 10.0 * k, cy), label, small.clone(), fg, w);
+                    ed.debug_rects.insert(key.into(), b);
+                    resp.clicked()
+                };
+                let (label, tip) = if pending.author_chat.is_some() {
+                    ("Send to author chat", "Send the requested changes back to the original author chat (chat-whiteboard-apply-changes)")
+                } else {
+                    ("Apply changes", "Ask the agent to implement the Changes wanted from this Whiteboard Defense (chat-whiteboard-apply-changes)")
+                };
+                if cbtn(ui, "whiteboard-apply-changes", label, tip, true) {
+                    act_kind = 1;
+                }
+                if cbtn(ui, "whiteboard-dismiss-changes", "Dismiss", "Dismiss these pending changes (chat-whiteboard-dismiss-changes)", false) {
+                    act_kind = 2;
+                }
+            }
+            match act_kind {
+                1 => self.whiteboard_apply_changes(ed),
+                2 => self.whiteboard_dismiss_changes(ed),
+                _ => {}
+            }
+            let lx = r.left() + 14.0 * k;
+            let kw = crate::chrome::text(&painter, egui::pos2(lx, cy), "Whiteboard", small.clone(), theme.red, 100.0 * k);
+            let n = pending.items.len();
+            let msg = format!("· {n} change{} wanted from this defense", if n == 1 { "" } else { "s" });
+            crate::chrome::text(&painter, egui::pos2(lx + kw + 6.0 * k, cy), &msg, small.clone(), theme.fg, (x - lx - kw - 14.0 * k).max(0.0));
+            ed.debug_rects.insert("whiteboard-changes".into(), r);
+        }
+        if let Some(nudge) = &wb_nudge {
+            let r = ask_bar;
+            painter.rect_filled(r, 10.0 * k, theme.bg_elevated);
+            painter.rect_stroke(r, 10.0 * k, Stroke::new(1.0, crate::chrome::tint(theme.accent, 0.7)), egui::StrokeKind::Inside);
+            let cy = r.center().y;
+            let mut x = r.right() - 8.0 * k;
+            let mut nudge_act = 0u8;
+            {
+                let mut nbtn = |ui: &mut egui::Ui, key: &'static str, label: &str, tip: &str, main: bool| -> bool {
+                    let w = crate::chrome::text_width(&painter, label, small.clone()) + 20.0 * k;
+                    let b = Rect::from_min_size(egui::pos2(x - w, cy - 13.0 * k), egui::vec2(w, 26.0 * k));
+                    x = b.left() - 6.0 * k;
+                    let resp = ui.interact(b, id.with(key), egui::Sense::click()).on_hover_text(tip);
+                    let (bg, fg) = if main { (theme.accent, crate::chrome::on(theme.accent, &theme)) } else { (if resp.hovered() { crate::chrome::hover_bg(&theme) } else { theme.chip() }, theme.fg) };
+                    painter.rect_filled(b, 8.0 * k, if main && resp.hovered() { theme.accent.gamma_multiply(1.15) } else { bg });
+                    crate::chrome::text(&painter, egui::pos2(b.left() + 10.0 * k, cy), label, small.clone(), fg, w);
+                    ed.debug_rects.insert(key.into(), b);
+                    resp.clicked()
+                };
+                if nbtn(ui, "whiteboard-nudge-start", "Defend", "Start a Whiteboard Defense on this report now (chat-whiteboard)", true) {
+                    nudge_act = 1;
+                }
+                if nbtn(ui, "whiteboard-nudge-dismiss", "Not now", "Dismiss this Whiteboard Defense nudge (chat-whiteboard-dismiss)", false) {
+                    nudge_act = 2;
+                }
+                if nbtn(ui, "whiteboard-nudge-poc", "PoC", "Mark this chat as a PoC / experiment: silence whiteboard nudges here (chat-whiteboard-toggle-poc)", false) {
+                    nudge_act = 3;
+                }
+            }
+            match nudge_act {
+                1 => {
+                    let entry = nudge.entry;
+                    self.start_whiteboard(ed, crate::chat_whiteboard::Options { entry: Some(entry), ..Default::default() });
+                }
+                2 => self.whiteboard_dismiss_nudge(ed),
+                3 => self.whiteboard_toggle_poc(ed, Some(true)),
+                _ => {}
+            }
+            let lx = r.left() + 14.0 * k;
+            let kw = crate::chrome::text(&painter, egui::pos2(lx, cy), "Whiteboard", small.clone(), theme.accent, 100.0 * k);
+            let msg = if nudge.agent_suggested {
+                format!("· Agent flagged: {}", nudge.reason)
+            } else {
+                format!("· {}", nudge.reason)
+            };
+            crate::chrome::text(&painter, egui::pos2(lx + kw + 6.0 * k, cy), &msg, small.clone(), theme.fg, (x - lx - kw - 14.0 * k).max(0.0));
+            ed.debug_rects.insert("whiteboard-nudge".into(), r);
         }
         if let Some((limit, continues)) = &held {
             let r = ask_bar;
@@ -4815,7 +5574,7 @@ impl Buffer for ChatBuffer {
         }
         hits.extend([("model", mr), ("thinking", think_r), ("machine", wr), ("keep-going", keep_r), ("send", send), ("card", card)].into_iter().filter(|(_, r)| r.width() > 0.0));
         // The toolbar's row: its pills, labels and the send button.
-        const TOOLBAR: [&str; 11] = ["model", "thinking", "machine", "keep-going", "permission-mode", "background", "limit", "context", "activity", "usage", "send"];
+        const TOOLBAR: [&str; 12] = ["model", "thinking", "machine", "keep-going", "permission-mode", "background", "limit", "poc", "context", "activity", "usage", "send"];
         let row: Vec<(&str, Rect)> = hits.iter().filter(|(n, _)| TOOLBAR.contains(n)).copied().collect();
         ed.check_row("composer", card, &row);
         self.composer_hits = hits;
@@ -4830,8 +5589,9 @@ impl Buffer for ChatBuffer {
             let commenting = self.commenting.is_some();
             if let Some(m) = ed.meta_mut(me) {
                 let challenging = self.challenge_form.is_some();
+                let whiteboarding = self.whiteboard_form.is_some();
                 let zoomed = self.zoomed.is_some();
-                for (mode, on) in [("chat-image", zoomed), ("chat-selection", selecting), ("chat-commenting", commenting), ("chat-challenging", challenging)] {
+                for (mode, on) in [("chat-image", zoomed), ("chat-selection", selecting), ("chat-commenting", commenting), ("chat-challenging", challenging), ("chat-whiteboarding", whiteboarding)] {
                     let has = m.minor_modes.iter().any(|x| x == mode);
                     if on && !has {
                         m.minor_modes.insert(0, mode.to_string());
@@ -5265,6 +6025,41 @@ mod tests {
         assert_eq!(f(28.0, true), "28s");
         assert_eq!(f(700.0, false), "11m 40s");
         assert_eq!(f(3600.0 * 2.0 + 300.0, false), "2h 05m");
+    }
+
+    #[test]
+    fn whiteboard_turns_are_not_task_reports_and_render_as_cards() {
+        let long_q = "## Whiteboard 1/4 · Tradeoff\n\n".to_string() + &"word ".repeat(90);
+        let entry = Entry::Assistant {
+            blocks: vec![AssistantContent::Text { text: long_q.clone(), text_signature: None }],
+            model: "mock/m".into(),
+            streaming: false,
+            continuation: false,
+            usage: None,
+            error: None,
+            cache: None,
+            elapsed_ms: None,
+        };
+        assert!(report_entries(&[entry], false, 80).is_empty(), "a whiteboard turn shouldn't become a report");
+
+        let t = crate::theme::Theme::default();
+        let m = Measure::Chars(8.0);
+        let turn = crate::chat_whiteboard::parse_turn(
+            "**Verdict:** Solid — avoids long DB locks.\n\n## Whiteboard 2/4 · Failure mode\n\nWhat happens if step 2 crashes?",
+        )
+        .unwrap();
+        let lines = whiteboard_lines(&turn, &t, &m, 800.0, None, None);
+        assert!(lines.iter().any(|l| l.text.contains("SOLID") && l.block.is_some_and(|b| b.bar == Some(t.green))));
+        assert!(lines.iter().any(|l| l.text.contains("WHITEBOARD") && l.text.contains("2/4") && l.block.is_some_and(|b| b.bar == Some(t.accent))));
+
+        let end = crate::chat_whiteboard::parse_turn(
+            "## Whiteboard Defense: Changes wanted\n\nGood grasp, one mismatch.\n\n## Covered\n- **Tradeoff:** Solid — clear.\n- **Adversarial:** Misaligned — wrong status code.\n",
+        )
+        .unwrap();
+        let sum_lines = whiteboard_lines(&end, &t, &m, 800.0, None, None);
+        assert!(sum_lines.iter().any(|l| l.text.contains("Changes wanted") && l.block.is_some_and(|b| b.bar == Some(t.red))));
+        assert!(sum_lines.iter().any(|l| l.marker.as_ref().is_some_and(|(m, f)| m == "✓" && *f == Face::ToolOk)));
+        assert!(sum_lines.iter().any(|l| l.marker.as_ref().is_some_and(|(m, f)| m == "✗" && *f == Face::ToolError)));
     }
 
     /// Lines that belong to the table (they carry a bordered card).

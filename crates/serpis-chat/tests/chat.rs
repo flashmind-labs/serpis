@@ -182,10 +182,11 @@ fn a_chat_runs_without_a_window_and_shows_elsewhere() {
     // APPEND_SYSTEM.md is added to serpis's prompt; the project's AGENTS.md is in it too.
     assert!(system.contains("You are an expert coding assistant") && system.contains("Always answer in British English.") && system.contains("Run the tests before saying it works."), "{system}");
     // Last, the ones serpis comes with, and the rule to end each task with a report written so.
-    // The challenge skill is for a report's challenger, by name: not offered.
-    assert_eq!(chat.skills(&host).iter().map(|s| (s.name.as_str(), s.source.as_str())).collect::<Vec<_>>(), [("review", "user"), ("grill", "pi"), ("deploy", "project"), ("report", "serpis"), ("diagrams", "serpis"), ("challenge", "serpis")]);
+    // The challenge and whiteboard skills are by name only: not offered in <available_skills>.
+    assert_eq!(chat.skills(&host).iter().map(|s| (s.name.as_str(), s.source.as_str())).collect::<Vec<_>>(), [("review", "user"), ("grill", "pi"), ("deploy", "project"), ("report", "serpis"), ("diagrams", "serpis"), ("challenge", "serpis"), ("whiteboard", "serpis")]);
     assert!(system.contains("<name>report</name>") && system.contains("your last message is a report"), "{system}");
-    assert!(!system.contains("<name>challenge</name>"), "{system}");
+    assert!(system.contains("**Whiteboard:**"), "{system}");
+    assert!(!system.contains("<name>challenge</name>") && !system.contains("<name>whiteboard</name>"), "{system}");
     // /skill:name sends its instructions with what follows; the transcript shows it as typed.
     chat.submit(&mut host, "/skill:review the last commit".into(), vec![], false, None).unwrap();
     finish(&mut chat, &mut host, &woken, &mut mirror);

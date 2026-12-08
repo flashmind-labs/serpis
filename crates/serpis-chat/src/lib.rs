@@ -768,10 +768,18 @@ impl Chat {
             let list = serpis_agent::skills::for_prompt(&ours, "Read");
             // Each task ends with a report in the skill's shape (chat-report-skill).
             let theirs = if host.var_bool("chat-report-skill", true) { theirs } else { Default::default() };
-            match serpis_agent::skills::report_rule(&ours, &theirs) {
-                Some(rule) => [list, rule].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n"),
-                None => list,
+            let nudge = host.var_str("chat-whiteboard-nudge").unwrap_or_else(|| "auto".into());
+            let mut parts = Vec::new();
+            if !list.is_empty() {
+                parts.push(list);
             }
+            if let Some(rule) = serpis_agent::skills::report_rule(&ours, &theirs) {
+                parts.push(rule);
+            }
+            if let Some(rule) = serpis_agent::skills::whiteboard_rule(&ours, &nudge) {
+                parts.push(rule);
+            }
+            parts.join("\n\n")
         });
         let launch = serpis_agent::claude_code::Launch {
             binary,
@@ -851,10 +859,18 @@ impl Chat {
                 Vec::new()
             };
             let list = serpis_agent::skills::for_prompt(&skills, tool_hint);
-            match serpis_agent::skills::report_rule(&skills, &Default::default()) {
-                Some(rule) => [list, rule].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n"),
-                None => list,
+            let nudge = host.var_str("chat-whiteboard-nudge").unwrap_or_else(|| "auto".into());
+            let mut parts = Vec::new();
+            if !list.is_empty() {
+                parts.push(list);
             }
+            if let Some(rule) = serpis_agent::skills::report_rule(&skills, &Default::default()) {
+                parts.push(rule);
+            }
+            if let Some(rule) = serpis_agent::skills::whiteboard_rule(&skills, &nudge) {
+                parts.push(rule);
+            }
+            parts.join("\n\n")
         })
     }
 
@@ -1160,7 +1176,7 @@ impl Chat {
                 }));
             }
         }
-        serpis_agent::skills::Places { agent_dir, pi_dir, cwd: self.cwd.clone(), paths, claude: host.var_bool("agent-skills-claude", false), home: dirs::home_dir().unwrap_or_default(), builtin: [("report", "chat-report-skill"), ("diagrams", "chat-diagrams"), ("challenge", "chat-report-challenge")].into_iter().filter(|(_, var)| host.var_bool(var, true)).map(|(name, _)| name.to_string()).collect() }
+        serpis_agent::skills::Places { agent_dir, pi_dir, cwd: self.cwd.clone(), paths, claude: host.var_bool("agent-skills-claude", false), home: dirs::home_dir().unwrap_or_default(), builtin: [("report", "chat-report-skill"), ("diagrams", "chat-diagrams"), ("challenge", "chat-report-challenge"), ("whiteboard", "chat-whiteboard")].into_iter().filter(|(_, var)| host.var_bool(var, true)).map(|(name, _)| name.to_string()).collect() }
     }
 
     /// The skills this chat has (none with `agent-skills` off).
@@ -1198,6 +1214,11 @@ impl Chat {
             }
             // Each task ends with a report in the skill's shape (chat-report-skill).
             if let Some(rule) = serpis_agent::skills::report_rule(&skills, &Default::default()) {
+                opts.guidelines.push(rule);
+            }
+            // Agent-suggested Whiteboard Defense on complex reports (chat-whiteboard-nudge).
+            let nudge = host.var_str("chat-whiteboard-nudge").unwrap_or_else(|| "auto".into());
+            if let Some(rule) = serpis_agent::skills::whiteboard_rule(&skills, &nudge) {
                 opts.guidelines.push(rule);
             }
         }

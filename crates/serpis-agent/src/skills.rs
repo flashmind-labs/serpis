@@ -50,11 +50,13 @@ pub struct Places {
 /// The skills serpis comes with: (name, its SKILL.md). `report`: how to write the message that
 /// ends a task (serpis draws one written that way as its parts). `diagrams`: when to draw a
 /// diagram, and how to write one so serpis draws it. `challenge`: how an agent challenges
-/// another's report (serpis places what it finds on that report); by name only.
+/// another's report (serpis places what it finds on that report); by name only. `whiteboard`:
+/// how an agent runs a Whiteboard Defense with the person; by name only.
 pub const BUILTIN: &[(&str, &str)] = &[
     ("report", include_str!("../../../skills/report/SKILL.md")),
     ("diagrams", include_str!("../../../skills/diagrams/SKILL.md")),
     ("challenge", include_str!("../../../skills/challenge/SKILL.md")),
+    ("whiteboard", include_str!("../../../skills/whiteboard/SKILL.md")),
 ];
 
 /// The skills serpis comes with, as files in `agent_dir`'s `builtin-skills` (a model reads a
@@ -91,6 +93,18 @@ pub fn report_rule(skills: &[Skill], also: &HashSet<String>) -> Option<String> {
             format!("{lead}: load the `report` skill when you start a task, not when you finish it, and write the report exactly as it says, every time, your reply to review comments too.")
         }),
     }
+}
+
+/// When the agent itself may suggest a Whiteboard Defense after complex, customer-facing work
+/// (`chat-whiteboard-nudge` is `"auto"` or `"agent"`), tell it how to flag a report with a
+/// one-line `**Whiteboard:**` note so serpis can offer the person a defense.
+pub fn whiteboard_rule(skills: &[Skill], nudge: &str) -> Option<String> {
+    if !matches!(nudge, "auto" | "agent") || !skills.iter().any(|s| s.name == "whiteboard") {
+        return None;
+    }
+    Some(
+        "When a report finishes substantial customer-facing or architectural work (meaningful tradeoffs, security or failure-mode assumptions, concurrency, data structures, or subtle edge cases — never trivial fixes or PoCs), you may add one line at the end of the report's intro before `## Needs you` or `## Changed`: `**Whiteboard:** <one-line reason naming the riskiest tradeoff or failure mode>` so serpis can offer the person a Whiteboard Defense.".into(),
+    )
 }
 
 /// Every skill the places hold, the first of each name kept.
@@ -399,6 +413,25 @@ mod tests {
         assert!(expand("/skill:quiet", &skills).is_some(), "by name it still works");
         assert_eq!(expand("/skill:nope x", &skills), None);
         assert_eq!(expand("hello", &skills), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn whiteboard_skill_is_explicit_only_and_rule_respects_nudge_mode() {
+        let root = std::env::temp_dir().join(format!("serpis-whiteboard-skill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (agent, cwd) = (root.join("agent"), root.join("project"));
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        let places = Places { agent_dir: agent, cwd, home: root.join("home"), builtin: vec!["whiteboard".into()], ..Default::default() };
+        let skills = discover(&places);
+        let wb = skills.iter().find(|s| s.name == "whiteboard").expect("whiteboard skill");
+        assert!(wb.explicit_only);
+        assert!(!for_prompt(&skills, "read").contains("<name>whiteboard</name>"));
+        assert!(expand("/skill:whiteboard start", &skills).is_some_and(|t| t.contains("Whiteboard Defense")));
+        assert!(whiteboard_rule(&skills, "auto").is_some_and(|r| r.contains("**Whiteboard:**")));
+        assert!(whiteboard_rule(&skills, "agent").is_some());
+        assert_eq!(whiteboard_rule(&skills, "off"), None);
+        assert_eq!(whiteboard_rule(&[], "auto"), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
