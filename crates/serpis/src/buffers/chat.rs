@@ -3463,7 +3463,7 @@ impl ChatBuffer {
         }
         let entry = entry.or_else(|| self.reports(ed).last().map(|(e, _)| *e));
         let mode = ed.var_str("chat-whiteboard-mode").as_deref().and_then(crate::chat_whiteboard::Mode::parse).unwrap_or_default();
-        let questions = ed.var("chat-whiteboard-questions").and_then(Value::as_u64).unwrap_or(4).clamp(1, 10) as usize;
+        let questions = crate::chat_whiteboard::default_questions(ed);
         let model = ed.var_str("chat-whiteboard-fresh-model").filter(|m| !m.is_empty()).or_else(|| self.node.state.model.clone());
         let stash = self.prompt.text();
         self.prompt.set_text("");
@@ -3492,7 +3492,7 @@ impl ChatBuffer {
         self.prompt.set_text(&stash);
         self.prompt.move_to_end();
         self.dirty = true;
-        let opts = crate::chat_whiteboard::Options { entry: f.entry, mode: Some(f.mode), questions: Some(f.questions), focus, fresh: f.fresh, model: f.model };
+        let opts = crate::chat_whiteboard::Options { entry: f.entry, mode: Some(f.mode), questions: f.questions, focus, fresh: f.fresh, model: f.model };
         if f.fresh {
             let Some(id) = ed.this_buffer() else { return };
             ed.main_sender().send(move |ed| {
@@ -3511,12 +3511,16 @@ impl ChatBuffer {
             opts.entry = self.reports(ed).last().map(|(e, _)| *e);
         }
         let mode = opts.mode.or_else(|| ed.var_str("chat-whiteboard-mode").as_deref().and_then(crate::chat_whiteboard::Mode::parse)).unwrap_or_default();
-        let questions = opts.questions.unwrap_or_else(|| ed.var("chat-whiteboard-questions").and_then(Value::as_u64).unwrap_or(4) as usize).clamp(1, 10);
+        let questions = opts.questions.map(|n| n.clamp(1, 10));
         opts.mode = Some(mode);
-        opts.questions = Some(questions);
+        opts.questions = questions;
         let opening = opts.entry.and_then(|e| self.report_text(e)).map(|t| crate::chat_review::opening_of(&t));
         let skill = crate::chat_whiteboard::skill_name(ed);
         let prompt = crate::chat_whiteboard::start_prompt(&skill, &opts, opening.as_deref());
+        let q_val = match questions {
+            Some(n) => serde_json::json!(n),
+            None => serde_json::json!("auto"),
+        };
         self.append_entry(
             crate::chat_whiteboard::ENTRY,
             serde_json::json!({
@@ -3524,14 +3528,14 @@ impl ChatBuffer {
                 "at": self.entries.len(),
                 "entry": opts.entry,
                 "mode": mode.as_str(),
-                "questions": questions,
+                "questions": q_val,
             }),
         );
         self.submit(ed, prompt, false);
         let chat = self.chat_id();
         let entry = opts.entry.map(|e| e + 1);
         ed.main_sender().send(move |ed| {
-            ed.run_hook("chat-whiteboard-started", &serde_json::json!({"chat": chat, "entry": entry, "mode": mode.as_str(), "questions": questions}));
+            ed.run_hook("chat-whiteboard-started", &serde_json::json!({"chat": chat, "entry": entry, "mode": mode.as_str(), "questions": q_val}));
         });
         self.dirty = true;
     }
@@ -4446,7 +4450,10 @@ impl ChatBuffer {
         crate::chrome::text(painter, egui::pos2(area.left() + kw + 8.0 * k, cy), "defense: test tradeoffs, failure modes and assumptions", small.clone(), theme.fg_dim, (cancel.left() - area.left() - kw - 16.0 * k).max(0.0));
         let cy = area.top() + 40.0 * k;
         let mode_label = format!("Mode · {}  ▾", f.mode.label());
-        let q_label = format!("{} question{}  ▾", f.questions, if f.questions == 1 { "" } else { "s" });
+        let q_label = match f.questions {
+            Some(n) => format!("{n} question{}  ▾", if n == 1 { "" } else { "s" }),
+            None => "Questions · Auto  ▾".into(),
+        };
         let mr = Rect::from_min_size(egui::pos2(area.left(), cy - 11.0 * k), egui::vec2(w(&mode_label), 22.0 * k));
         if button(ui, mr, &mode_label, false, "w-mode", rects) {
             act = Some(ReviewAct::WhiteboardMode);
@@ -5401,7 +5408,8 @@ impl Buffer for ChatBuffer {
             match nudge_act {
                 1 => {
                     let entry = nudge.entry;
-                    self.start_whiteboard(ed, crate::chat_whiteboard::Options { entry: Some(entry), ..Default::default() });
+                    let questions = crate::chat_whiteboard::default_questions(ed);
+                    self.start_whiteboard(ed, crate::chat_whiteboard::Options { entry: Some(entry), questions, ..Default::default() });
                 }
                 2 => self.whiteboard_dismiss_nudge(ed),
                 3 => self.whiteboard_toggle_poc(ed, Some(true)),

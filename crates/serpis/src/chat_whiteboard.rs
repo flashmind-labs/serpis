@@ -235,7 +235,8 @@ pub struct Form {
     /// The report entry being defended (None: the whole session so far).
     pub entry: Option<usize>,
     pub mode: Mode,
-    pub questions: usize,
+    /// Fixed question count (1..=10), or None for Auto (the agent sizes M to fit the scope).
+    pub questions: Option<usize>,
     /// Run in a fresh examiner chat (optionally another vendor's model) instead of
     /// this chat.
     pub fresh: bool,
@@ -283,7 +284,7 @@ pub struct FreshRun {
     pub examiner: String,
     pub model: Option<String>,
     pub mode: Mode,
-    pub questions: usize,
+    pub questions: Option<usize>,
     pub outcome: Option<Outcome>,
 }
 
@@ -526,6 +527,34 @@ pub fn skill_name(ed: &Editor) -> String {
     ed.var_str("chat-whiteboard-skill").filter(|s| !s.is_empty()).unwrap_or_else(|| "whiteboard".into())
 }
 
+/// Parse a question-count value: `"auto"` / `0` / `null` → `None` (Auto), `1..=10` → `Some(n)`.
+pub fn parse_questions(v: &Value) -> Option<usize> {
+    if let Some(n) = v.as_u64() {
+        return (n > 0).then(|| (n as usize).clamp(1, 10));
+    }
+    if let Some(s) = v.as_str() {
+        if s.trim().eq_ignore_ascii_case("auto") {
+            return None;
+        }
+        if let Ok(n) = s.trim().parse::<usize>() {
+            return (n > 0).then(|| n.clamp(1, 10));
+        }
+    }
+    None
+}
+
+/// Default question count from `chat-whiteboard-questions` (`None` = Auto).
+pub fn default_questions(ed: &Editor) -> Option<usize> {
+    ed.var("chat-whiteboard-questions").and_then(parse_questions)
+}
+
+fn questions_json(q: Option<usize>) -> Value {
+    match q {
+        Some(n) => json!(n),
+        None => json!("auto"),
+    }
+}
+
 /// How the agent is told the mode, at the start.
 fn mode_line(mode: Mode) -> &'static str {
     match mode {
@@ -534,16 +563,23 @@ fn mode_line(mode: Mode) -> &'static str {
     }
 }
 
+fn count_clause(questions: Option<usize>) -> String {
+    match questions.map(|n| n.clamp(1, 10)) {
+        Some(n) => format!("with {n} question{}", if n == 1 { "" } else { "s" }),
+        None => "(pick the number of questions M to fit the real scope — typically 2–3 for a focused change, 4–6 for a larger or riskier one; never pad with filler questions)".into(),
+    }
+}
+
 /// Build the message that starts an in-chat Whiteboard Defense via `/skill:<skill>`.
 pub fn start_prompt(skill: &str, opts: &Options, report_opening: Option<&str>) -> String {
-    let count = opts.questions.unwrap_or(4).clamp(1, 10);
+    let count = count_clause(opts.questions);
     let scope = match report_opening.filter(|s| !s.is_empty()) {
         Some(open) => format!("Focus on the work in your report starting \"{open}\" and the decisions behind it."),
         None => "Focus on the work we have done so far in this session and the decisions behind it.".into(),
     };
     let mode_line = mode_line(opts.mode.unwrap_or_default());
     let mut out = format!(
-        "/skill:{skill} Start a Whiteboard Defense with {count} questions.\n\n{mode_line}\n{scope}\nFirst inspect the actual diff on disk (`git diff HEAD` or recent commits) so your questions are grounded in the real code, not just memory.\n\nAsk question 1 now."
+        "/skill:{skill} Start a Whiteboard Defense {count}.\n\n{mode_line}\n{scope}\nFirst inspect the actual diff on disk (`git diff HEAD` or recent commits) so your questions are grounded in the real code, not just memory.\n\nAsk question 1 now."
     );
     let focus = opts.focus.trim();
     if !focus.is_empty() {
@@ -555,10 +591,10 @@ pub fn start_prompt(skill: &str, opts: &Options, report_opening: Option<&str>) -
 /// Build the message that starts a fresh examiner's Whiteboard Defense in a separate chat. It is
 /// told not to edit; it works in the author's checkout with its usual tools, so nothing stops it.
 pub fn fresh_prompt(skill: &str, opts: &Options, report: Option<&str>) -> String {
-    let count = opts.questions.unwrap_or(4).clamp(1, 10);
+    let count = count_clause(opts.questions);
     let mode_line = mode_line(opts.mode.unwrap_or_default());
     let mut out = format!(
-        "/skill:{skill} You are a **fresh examiner** running a read-only Whiteboard Defense with {count} questions.\n\n{mode_line}\nAnother agent wrote the changes in this checkout. Do not modify any files. First inspect `git diff HEAD` (and `git status --short` or recent commits if changes are already committed) and read the relevant code yourself so you catch blind spots the author missed.\n"
+        "/skill:{skill} You are a **fresh examiner** running a read-only Whiteboard Defense {count}.\n\n{mode_line}\nAnother agent wrote the changes in this checkout. Do not modify any files. First inspect `git diff HEAD` (and `git status --short` or recent commits if changes are already committed) and read the relevant code yourself so you catch blind spots the author missed.\n"
     );
     if let Some(r) = report.map(str::trim).filter(|r| !r.is_empty()) {
         out.push_str(&format!("\n<report>\n{r}\n</report>\n"));
@@ -769,7 +805,7 @@ fn marks(custom: &[(String, Value)]) -> Marks {
                 at: v["at"].as_u64().unwrap_or(0) as usize,
                 entry: v["entry"].as_u64().map(|e| e as usize),
                 mode: v["mode"].as_str().and_then(Mode::parse).unwrap_or_default(),
-                questions: v["questions"].as_u64().unwrap_or(4) as usize,
+                questions: parse_questions(&v["questions"]).unwrap_or(0),
                 typed: false,
             }),
             "ended" => m.ends.push(v["at"].as_u64().unwrap_or(0) as usize),
@@ -781,7 +817,7 @@ fn marks(custom: &[(String, Value)]) -> Marks {
                         examiner,
                         model: v["model"].as_str().map(str::to_string),
                         mode: v["mode"].as_str().and_then(Mode::parse).unwrap_or_default(),
-                        questions: v["questions"].as_u64().unwrap_or(4) as usize,
+                        questions: parse_questions(&v["questions"]),
                         outcome: None,
                     });
                 }
@@ -887,7 +923,7 @@ pub fn scan(entries: &[Entry], custom: &[(String, Value)], running: bool, skill:
             && let Some(rest) = text.trim_start().strip_prefix(&typed)
             && rest.chars().next().is_none_or(char::is_whitespace)
         {
-            starts.push(StartMark { at: i, entry: None, mode: Mode::Defense, questions: 4, typed: true });
+            starts.push(StartMark { at: i, entry: None, mode: Mode::Defense, questions: 0, typed: true });
         }
     }
     // At the same place, what was typed first: the mark then fills in its mode.
@@ -1092,10 +1128,10 @@ pub fn start_fresh(ed: &mut Editor, source_buf: BufferId, mut opts: Options) -> 
         anyhow::bail!("Fresh-agent Whiteboard Defense on a remote machine isn't supported yet; run in-chat instead");
     }
     let mode = opts.mode.or_else(|| ed.var_str("chat-whiteboard-mode").as_deref().and_then(Mode::parse)).unwrap_or_default();
-    let questions = opts.questions.unwrap_or_else(|| ed.var("chat-whiteboard-questions").and_then(Value::as_u64).unwrap_or(4) as usize).clamp(1, 10);
+    let questions = opts.questions.map(|n| n.clamp(1, 10));
     opts.entry = report_entry;
     opts.mode = Some(mode);
-    opts.questions = Some(questions);
+    opts.questions = questions;
     let model = opts
         .model
         .clone()
@@ -1121,7 +1157,7 @@ pub fn start_fresh(ed: &mut Editor, source_buf: BufferId, mut opts: Options) -> 
                     "at": 0,
                     "entry": report_entry,
                     "mode": mode.as_str(),
-                    "questions": questions,
+                    "questions": questions_json(questions),
                 }),
             );
             c.submit(ed, prompt, false);
@@ -1141,13 +1177,13 @@ pub fn start_fresh(ed: &mut Editor, source_buf: BufferId, mut opts: Options) -> 
                 "examiner": examiner_chat,
                 "model": model,
                 "mode": mode.as_str(),
-                "questions": questions,
+                "questions": questions_json(questions),
             }),
         );
     });
     ed.show_buffer(examiner_buf);
     ed.message(format!("Starting fresh Whiteboard Defense with {}…", model.as_deref().unwrap_or("the default model")));
-    let hook_payload = json!({"chat": source_chat, "examiner": examiner_chat, "fresh": true, "entry": report_entry.map(|e| e + 1), "mode": mode.as_str(), "questions": questions});
+    let hook_payload = json!({"chat": source_chat, "examiner": examiner_chat, "fresh": true, "entry": report_entry.map(|e| e + 1), "mode": mode.as_str(), "questions": questions_json(questions)});
     ed.run_hook("chat-whiteboard-started", &hook_payload);
     Ok(())
 }
@@ -1213,7 +1249,7 @@ pub fn to_json(state: &State, form: Option<(&Form, &str)>) -> Value {
             "examiner": r.examiner,
             "model": r.model,
             "mode": r.mode.as_str(),
-            "questions": r.questions,
+            "questions": questions_json(r.questions),
             "outcome": r.outcome.map(Outcome::name),
         })).collect::<Vec<_>>(),
         "pending_changes": state.pending_changes.as_ref().map(|p| json!({
@@ -1233,7 +1269,7 @@ pub fn to_json(state: &State, form: Option<(&Form, &str)>) -> Value {
         "form": form.map(|(f, focus)| json!({
             "entry": f.entry.map(|e| e + 1),
             "mode": f.mode.as_str(),
-            "questions": f.questions,
+            "questions": questions_json(f.questions),
             "fresh": f.fresh,
             "model": f.model,
             "focus": focus,
@@ -1266,8 +1302,8 @@ pub fn install(ed: &mut Editor) {
     );
     ed.defvar(
         "chat-whiteboard-questions",
-        json!(4),
-        "Default number of questions in a Whiteboard Defense (1 to 10).",
+        json!("auto"),
+        "Default number of questions in a Whiteboard Defense: \"auto\" (the agent sizes M to fit the scope, typically 2–3 for a focused change or 4–6 for a larger one), or a fixed number from 1 to 10.",
     );
     ed.defvar(
         "chat-whiteboard-threshold",
@@ -1303,10 +1339,14 @@ pub fn install(ed: &mut Editor) {
             }
             let p = a.params.first().cloned().unwrap_or(Value::Null);
             let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string).filter(|s| !s.is_empty());
+            let questions = match p.get("questions") {
+                Some(v) => parse_questions(v),
+                None => default_questions(ed),
+            };
             let opts = Options {
                 entry: p.get("entry").and_then(Value::as_u64).map(|e| e.saturating_sub(1) as usize),
                 mode: s("mode").as_deref().and_then(Mode::parse),
-                questions: p.get("questions").and_then(Value::as_u64).map(|n| n as usize),
+                questions,
                 focus: s("focus").unwrap_or_default(),
                 fresh: p.get("fresh").and_then(Value::as_bool).unwrap_or(false),
                 model: s("model"),
@@ -1345,17 +1385,21 @@ pub fn install(ed: &mut Editor) {
             }
         })
     });
-    ed.define_command("chat-whiteboard-form-questions", "Change the question count of the Whiteboard Defense being set up (param: count; none cycles 3, 4, 5, 6).", o, |ed, a| {
-        let set = a.params.first().and_then(Value::as_u64).map(|n| (n as usize).clamp(1, 10));
+    ed.define_command("chat-whiteboard-form-questions", "Change the question count of the Whiteboard Defense being set up (param: \"auto\" or 1..10; none cycles Auto, 3, 4, 5, 6).", o, |ed, a| {
+        let given = a.params.first().cloned();
         with_chat(ed, |c, _| {
             if let Some(f) = c.whiteboard_form_mut() {
-                f.questions = set.unwrap_or_else(|| match f.questions {
-                    ..=2 => 3,
-                    3 => 4,
-                    4 => 5,
-                    5 => 6,
-                    _ => 3,
-                });
+                f.questions = match given.as_ref() {
+                    Some(v) => parse_questions(v),
+                    None => match f.questions {
+                        None => Some(3),
+                        Some(..=2) => Some(3),
+                        Some(3) => Some(4),
+                        Some(4) => Some(5),
+                        Some(5) => Some(6),
+                        Some(_) => None,
+                    },
+                };
             }
         })
     });
@@ -1688,5 +1732,23 @@ mod tests {
         assert_eq!(detect_sensitive(&paths(&["src/consensus/raft_log.rs"]), "", &["raft".into()]), vec!["raft"]);
         assert_eq!(detect_sensitive(&[], "Reworked the raft leader election.", &["raft".into()]), vec!["raft"]);
         assert!(detect_sensitive(&[], "Reworked the aircraft code.", &["raft".into()]).is_empty());
+    }
+
+    #[test]
+    fn prompts_support_auto_and_fixed_question_counts() {
+        let auto_p = start_prompt("whiteboard", &Options::default(), None);
+        assert!(auto_p.contains("pick the number of questions M to fit the real scope"), "{auto_p}");
+        assert!(!auto_p.contains("with 4 questions"), "{auto_p}");
+
+        let fixed_p = start_prompt("whiteboard", &Options { questions: Some(3), ..Default::default() }, None);
+        assert!(fixed_p.contains("with 3 questions"), "{fixed_p}");
+
+        let fresh_auto = fresh_prompt("whiteboard", &Options::default(), None);
+        assert!(fresh_auto.contains("pick the number of questions M"), "{fresh_auto}");
+
+        assert_eq!(parse_questions(&json!("auto")), None);
+        assert_eq!(parse_questions(&json!(0)), None);
+        assert_eq!(parse_questions(&json!(5)), Some(5));
+        assert_eq!(parse_questions(&json!(99)), Some(10));
     }
 }

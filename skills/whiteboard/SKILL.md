@@ -33,6 +33,7 @@ files yourself, and do not modify any files.
 ## Rules
 
 - **One question at a time.** Never list all questions up front. Ask one, wait for their answer, assess it, then ask the next.
+- **Size the defense to the scope.** If the person asks for a specific number of questions, use it. Otherwise, pick `M` to match the real decisions and risks in the diff (typically 2–3 for a focused change, 4–6 for a larger or riskier one). Never pad with filler questions to hit a number, and wrap up early if the important decisions are already covered.
 - **Ground every question in the real code and decisions.** Refer to concrete behavior, tradeoffs, and edge cases from the diff and session — never generic textbook questions.
 - **Keep questions crisp.** Two to four sentences max. Plain, colleague-at-a-whiteboard tone.
 - **Do not edit code during the defense** unless you are in the author's chat AND the person explicitly asks you to change something after a misalignment is found. A fresh examiner never edits code.
@@ -50,12 +51,12 @@ Serpis draws each part of the defense from these exact headings and labels. Keep
 ### Asking a question
 
 ```markdown
-## Whiteboard 1/4 · Tradeoff
+## Whiteboard 1/3 · Tradeoff
 
 We used optimistic concurrency on the queue row instead of a serializable transaction. What breaks under high write contention, and how does a caller observe it?
 ```
 
-Use `## Whiteboard N/M · <Topic>` with the question number, total, and a short topic (`Tradeoff`, `Failure mode`, `Adversarial`, `Data structure`, `Invariant`, `Edge case`, `Architecture`, or `Follow-up`).
+Use `## Whiteboard N/M · <Topic>` with the question number, your chosen or requested total `M` (`3` above is only an example), and a short topic (`Tradeoff`, `Failure mode`, `Adversarial`, `Data structure`, `Invariant`, `Edge case`, `Architecture`, or `Follow-up`).
 
 ### Assessing an answer
 
@@ -64,7 +65,7 @@ Start your reply with a single verdict line, then move directly to the next `## 
 ```markdown
 **Verdict:** Solid — retries surface as 409s and callers back off, though unbounded burst traffic still amplifies read load.
 
-## Whiteboard 2/4 · Failure mode
+## Whiteboard 2/3 · Failure mode
 
 ...
 ```
@@ -89,7 +90,6 @@ You have a clear handle on the concurrency model and retry boundaries; the one n
 - **Tradeoff:** Solid — optimistic locking and contention tradeoffs.
 - **Failure mode:** Partial — clarified what happens when the worker restarts mid-batch.
 - **Adversarial:** Solid — duplicate delivery and idempotency key scoping.
-- **Invariant:** Gap — noted that clock skew can reorder events across nodes.
 
 ## Gaps filled
 - Worker restarts leave rows in `claimed` until the 30 s lease expires (`src/queue.rs:142`).

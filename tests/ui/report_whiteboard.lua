@@ -103,8 +103,9 @@ local steps = {
     local wb = serpis.chat.whiteboard(chat)
     T.check("Defend opens setup form", wb.form ~= nil, true)
     T.check("default mode is defense", wb.form and wb.form.mode, "defense")
+    T.check("default questions is auto", wb.form and wb.form.questions, "auto")
     T.check("chat-whiteboarding minor mode active", table.concat(serpis.buffer.modes(), ","):find("chat-whiteboarding", 1, true) ~= nil, true)
-    -- Click Mode -> socratic, click Questions -> 5.
+    -- Click Mode -> socratic, click Questions -> 3.
     click(d.rect("whiteboard-mode"))
     return 400
   end,
@@ -115,7 +116,7 @@ local steps = {
   function()
     local wb = serpis.chat.whiteboard(chat)
     T.check("mode clicked to socratic", wb.form and wb.form.mode, "socratic")
-    T.check("questions cycled to 5", wb.form and wb.form.questions, 5)
+    T.check("questions cycled to 3", wb.form and wb.form.questions, 3)
     -- Toggle back via M-m, type optional focus, submit with RET.
     T.press("M-m")
     d.text("Focus on optimistic locking.")
