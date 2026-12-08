@@ -88,7 +88,7 @@ async fn check(resp: reqwest::Response, who: &str) -> anyhow::Result<Value> {
         let message = format!("{who} search error {}: {}", status.as_u16(), serpis_ai::stream::truncate_chars(&body, 300));
         return Err(ProviderError { status: status.as_u16(), message, retry_after: None }.into());
     }
-    Ok(serde_json::from_str(&body)?)
+    Ok(serpis_json::from_str(&body)?)
 }
 
 pub struct Brave;
@@ -228,7 +228,7 @@ fn exa_mcp_results(body: &str, opts: &SearchOptions) -> anyhow::Result<Vec<Searc
         .lines()
         .filter_map(|l| l.strip_prefix("data:"))
         .chain([body])
-        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .filter_map(|l| serpis_json::from_str::<Value>(l.trim()).ok())
         .find(|v| v.get("result").is_some() || v.get("error").is_some())
         .ok_or_else(|| anyhow::anyhow!("Exa (free, no key) returned no reply"))?;
     if let Some(e) = reply.get("error") {

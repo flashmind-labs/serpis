@@ -58,7 +58,7 @@ impl AgentTool for EditTool {
     fn prepare_arguments(&self, mut args: Value) -> Value {
         let Some(obj) = args.as_object_mut() else { return args };
         if let Some(Value::String(s)) = obj.get("edits") {
-            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+            if let Ok(parsed) = serpis_json::from_str::<Value>(s) {
                 if parsed.is_array() {
                     obj.insert("edits".into(), parsed);
                 } else if is_single_edit(&parsed) {

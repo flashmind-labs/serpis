@@ -213,7 +213,7 @@ pub async fn usage(binary: &Path) -> Result<Value> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut found = None;
     while let Ok(Ok(Some(line))) = tokio::time::timeout_at(deadline, lines.next_line()).await {
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+        let Ok(value) = serpis_json::from_str::<Value>(&line) else {
             continue;
         };
         if value["event"].as_str() == Some("command_result")
@@ -243,7 +243,7 @@ async fn wait_response(
             .await
             .context("Antigravity ACP timed out")??
             .context("Antigravity ACP stopped")?;
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+        let Ok(value) = serpis_json::from_str::<Value>(&line) else {
             continue;
         };
         if value["id"].as_u64() == Some(id) {

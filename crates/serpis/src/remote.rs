@@ -339,7 +339,7 @@ fn refresh_rayfish(ed: &mut Editor) {
     ed.rt.spawn(async move {
         // A daemon that isn't running answers in words, not JSON: no peers, then.
         let out = tokio::process::Command::new(ray).args(["status", "--json"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().await;
-        let peers = out.ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()).map(|s| rayfish_peers(&s)).unwrap_or_default();
+        let peers = out.ok().and_then(|o| serpis_json::from_slice::<Value>(&o.stdout).ok()).map(|s| rayfish_peers(&s)).unwrap_or_default();
         main.send(move |ed| {
             let targets: Vec<Machine> = peers.into_iter().map(|(host, state)| Machine { target: ssh_target(ed, &host, None), name: host, source: "rayfish", detail: state }).collect();
             ed.remote.rayfish = targets;
@@ -642,7 +642,7 @@ fn local_setup(ed: &Editor) -> Setup {
             auth.insert(p, json!({"type": "api_key", "key": key}));
         }
     }
-    let models = std::fs::read_to_string(ed.registry.models_file_path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|m| m.get("providers").is_some_and(|p| p.as_object().is_some_and(|o| !o.is_empty())));
+    let models = std::fs::read_to_string(ed.registry.models_file_path()).ok().and_then(|t| serpis_json::from_str::<Value>(&t).ok()).filter(|m| m.get("providers").is_some_and(|p| p.as_object().is_some_and(|o| !o.is_empty())));
     let mut settings = serde_json::Map::new();
     for k in ["agent-model", "agent-thinking"] {
         if let Some(v) = ed.var_str(k).filter(|v| !v.is_empty()) {

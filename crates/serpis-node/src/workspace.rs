@@ -126,7 +126,7 @@ fn registry_path(home: &Path) -> PathBuf {
 }
 
 fn load_registry(home: &Path) -> BTreeMap<String, Entry> {
-    std::fs::read_to_string(registry_path(home)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    std::fs::read_to_string(registry_path(home)).ok().and_then(|t| serpis_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 fn record(home: &Path, key: &str, entry: Entry) -> Result<()> {

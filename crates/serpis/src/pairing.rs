@@ -324,7 +324,7 @@ fn ask_address(ed: &mut Editor, machines: Vec<String>) {
     let main = ed.main_sender();
     ed.rt.spawn(async move {
         let out = tokio::time::timeout(Duration::from_secs(5), tokio::process::Command::new(cmd).args(["status", "--json"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output()).await;
-        let found = out.ok().and_then(Result::ok).and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()).map(|s| tailscale_addresses(&s)).unwrap_or_default();
+        let found = out.ok().and_then(Result::ok).and_then(|o| serpis_json::from_slice::<Value>(&o.stdout).ok()).map(|s| tailscale_addresses(&s)).unwrap_or_default();
         main.send(move |ed| address_arrived(ed, found));
     });
     let cands = address_candidates(ed);
@@ -675,7 +675,7 @@ mod tests {
         let s = Shared { machine: "box".into(), name: "box".into(), host: "box.local".into(), port: 22, user: "me".into(), keys: vec!["ssh-ed25519 AAAA".into()] };
         let url = link("abc", private, 1_800_000_000, &[s]);
         let data = url.strip_prefix("serpis://pair#").unwrap();
-        let v: Value = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(data).unwrap()).unwrap();
+        let v: Value = serpis_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(data).unwrap()).unwrap();
         assert_eq!(v, json!({"v": 1, "p": "abc", "k": "b3BlbnNzaAAAAA", "x": 1_800_000_000u64, "m": [{"n": "box", "h": "box.local", "p": 22, "u": "me", "k": ["ssh-ed25519 AAAA"]}]}));
     }
 

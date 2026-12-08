@@ -1,0 +1,37 @@
+[package]
+name = "serpis-bench"
+description = "Benchmarks: JSON parsing (serde_json, simd-json) and global allocators on serpis's payloads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+mimalloc = ["dep:mimalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+snmalloc = ["dep:snmalloc-rs"]
+jemalloc-override = ["jemalloc", "tikv-jemallocator/override_allocator_on_supported_platforms"]
+check-malloc = ["jemalloc-override", "dep:tikv-jemalloc-ctl", "tikv-jemallocator/stats"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+simd-json = { version = "0.19", features = ["big-int-as-float"] }
+serpis-ai.workspace = true
+serpis-proto.workspace = true
+serpis-json.workspace = true
+mimalloc = { version = "0.1", optional = true }
+tikv-jemallocator = { version = "0.8", optional = true }
+snmalloc-rs = { version = "0.7", optional = true }
+tikv-jemalloc-ctl = { version = "0.8", optional = true, features = ["stats"] }
+
+[dev-dependencies]
+divan = "0.1"
+
+[[bench]]
+name = "json"
+harness = false
+
+[[bench]]
+name = "alloc"
+harness = false

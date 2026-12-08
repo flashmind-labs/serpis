@@ -17,12 +17,14 @@ default = ["node"]
 node = ["dep:serpis-ai", "dep:serpis-agent", "dep:serpis-chat", "dep:futures", "dep:uuid", "dep:base64", "dep:tracing-subscriber", "dep:nix", "dep:mlua", "dep:avt"]
 
 [dependencies]
+tikv-jemallocator.workspace = true
 serpis-ai = { workspace = true, optional = true }
 serpis-agent = { workspace = true, optional = true }
 serpis-chat = { workspace = true, optional = true }
 serpis-proto.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+serpis-json.workspace = true
 serde.workspace = true
 tokio.workspace = true
 futures = { workspace = true, optional = true }

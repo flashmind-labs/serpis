@@ -183,7 +183,7 @@ pub fn bundled() -> &'static BTreeMap<String, ThemeSpec> {
     B.get_or_init(|| {
         let mut m = BTreeMap::new();
         for src in [include_str!("../themes/modus.json"), include_str!("../themes/github.json"), include_str!("../themes/rayfish.json")] {
-            let parsed: BTreeMap<String, ThemeSpec> = serde_json::from_str(src).expect("bundled theme JSON");
+            let parsed: BTreeMap<String, ThemeSpec> = serpis_json::from_str(src).expect("bundled theme JSON");
             m.extend(parsed);
         }
         m
@@ -332,14 +332,14 @@ impl Editor {
     /// Remember an interactive choice across restarts (`state.json`).
     pub fn persist_state(&self, key: &str, value: serde_json::Value) {
         let path = state_path();
-        let mut state: serde_json::Value = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({}));
+        let mut state: serde_json::Value = std::fs::read_to_string(&path).ok().and_then(|s| serpis_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({}));
         state[key] = value;
         let _ = std::fs::create_dir_all(crate::config_dir());
         let _ = std::fs::write(path, serde_json::to_string_pretty(&state).unwrap_or_default());
     }
 
     pub fn persisted_state(key: &str) -> Option<serde_json::Value> {
-        let state: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(state_path()).ok()?).ok()?;
+        let state: serde_json::Value = serpis_json::from_str(&std::fs::read_to_string(state_path()).ok()?).ok()?;
         state.get(key).cloned()
     }
 }

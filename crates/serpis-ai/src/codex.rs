@@ -203,7 +203,7 @@ async fn wait_answer(
 ) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(60), async {
         while let Some(line) = lines.next_line().await? {
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            let Ok(value) = serpis_json::from_str::<Value>(&line) else {
                 continue;
             };
             if value["id"].as_u64() == Some(id) {

@@ -108,7 +108,7 @@ pub fn default_model(registry: &Registry, agent_model: Option<&str>) -> Option<M
 /// A setting from pi's `~/.pi/agent/settings.json`.
 pub fn pi_setting(key: &str) -> Option<String> {
     let p = dirs::home_dir()?.join(".pi/agent/settings.json");
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
+    let v: Value = serpis_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
     v.get(key)?.as_str().map(str::to_string)
 }
 
@@ -1152,7 +1152,7 @@ impl Chat {
         // pi's: its skills folder, and the paths its `skills` setting adds (from its directory).
         let pi_dir = host.var_bool("agent-skills-pi", true).then(serpis_ai::Paths::pi_agent_dir);
         if let Some(pi) = &pi_dir {
-            let settings: Option<Value> = std::fs::read_to_string(pi.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+            let settings: Option<Value> = std::fs::read_to_string(pi.join("settings.json")).ok().and_then(|t| serpis_json::from_str(&t).ok());
             if let Some(Value::Array(a)) = settings.as_ref().and_then(|v| v.get("skills")) {
                 paths.extend(a.iter().filter_map(Value::as_str).filter(|p| !p.starts_with('!') && !p.starts_with('-')).map(|p| {
                     let p = expand_home(p.trim_start_matches('+'));

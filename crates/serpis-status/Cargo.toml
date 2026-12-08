@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+serpis-json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

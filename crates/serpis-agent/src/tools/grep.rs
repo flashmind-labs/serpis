@@ -89,7 +89,7 @@ impl AgentTool for GrepTool {
                     l = lines.next_line() => l?,
                 };
                 let Some(line) = line else { break };
-                let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
+                let Ok(ev) = serpis_json::from_str::<Value>(&line) else { continue };
                 if ev["type"] == "match" {
                     if let (Some(p), Some(n)) = (ev.pointer("/data/path/text").and_then(Value::as_str), ev.pointer("/data/line_number").and_then(Value::as_u64)) {
                         matches.push((PathBuf::from(p), n as usize, ev.pointer("/data/lines/text").and_then(Value::as_str).map(str::to_string)));

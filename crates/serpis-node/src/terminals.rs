@@ -292,8 +292,8 @@ async fn connection(stream: tokio::net::UnixStream, id: u64, terms: Terms, stop:
         decoder.push(&buf[..n]);
         loop {
             match decoder.next() {
-                Ok(Some((tag::CALL, body))) => {
-                    let Ok(call) = serde_json::from_slice::<Call>(&body) else { continue };
+                Ok(Some((tag::CALL, mut body))) => {
+                    let Ok(call) = serpis_json::from_mut_slice::<Call>(&mut body) else { continue };
                     let stopping = matches!(call.request, Request::Stop);
                     let response = answer(&terms, id, &tx, call.request).unwrap_or_else(|e| Response::Error { message: format!("{e:#}") });
                     let _ = tx.send(wire::encode(tag::REPLY, &Reply { id: call.id, response }));

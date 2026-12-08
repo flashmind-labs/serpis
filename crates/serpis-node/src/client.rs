@@ -350,8 +350,8 @@ impl Client {
                 d.push(&buf[..n]);
                 loop {
                     match d.next() {
-                        Ok(Some((tag::REPLY, body))) => {
-                            if let Ok(reply) = serde_json::from_slice::<Reply>(&body) {
+                        Ok(Some((tag::REPLY, mut body))) => {
+                            if let Ok(reply) = serpis_json::from_mut_slice::<Reply>(&mut body) {
                                 if let Some(tx) = p.lock().unwrap().remove(&reply.id) {
                                     let _ = tx.send(reply.response);
                                 }
@@ -362,7 +362,7 @@ impl Client {
                                 let _ = ev_tx.send(Event::TerminalOutput { name, data: data.to_vec() });
                             }
                         }
-                        Ok(Some((tag::EVENT, body))) => match serde_json::from_slice::<Event>(&body) {
+                        Ok(Some((tag::EVENT, mut body))) => match serpis_json::from_mut_slice::<Event>(&mut body) {
                             Ok(e) => {
                                 let _ = ev_tx.send(e);
                             }

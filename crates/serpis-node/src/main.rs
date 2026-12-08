@@ -16,6 +16,9 @@
 //! - `serpis-node mcp-challenge`: a challenger's tools as an MCP server on stdin and stdout, for
 //!   the report in `SERPIS_CHALLENGE_REPORT` (what a challenger on a CLI harness is given).
 
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("serpis-node-rt").build()?;
@@ -82,7 +85,7 @@ fn main() -> anyhow::Result<()> {
             let mut line = String::new();
             let mut stdin = tokio::io::BufReader::new(tokio::io::AsyncReadExt::take(tokio::io::stdin(), 8192));
             tokio::io::AsyncBufReadExt::read_line(&mut stdin, &mut line).await?;
-            let offer: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+            let offer: serde_json::Value = serpis_json::from_str(&line).unwrap_or_default();
             let (key, label) = (offer["key"].as_str().unwrap_or("").to_string(), offer["label"].as_str().unwrap_or("").to_string());
             let target = serpis_node::client::Target::Local(serpis_node::socket_path());
             let answer = match serpis_node::client::Client::connect(&target, "serpis-node pair").await {

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/serpis-ai", "crates/serpis-proto", "crates/serpis-chat", "crates/serpis-node", "crates/serpis-agent", "crates/serpis", "crates/serpis-bin", "crates/serpis-testkit", "crates/serpis-mobile", "crates/serpis-status", "examples/plugins/hello"]
+members = ["crates/serpis-json", "crates/serpis-bench", "crates/serpis-ai", "crates/serpis-proto", "crates/serpis-chat", "crates/serpis-node", "crates/serpis-agent", "crates/serpis", "crates/serpis-bin", "crates/serpis-testkit", "crates/serpis-mobile", "crates/serpis-status", "examples/plugins/hello"]
 resolver = "3"
 
 [workspace.package]
@@ -15,6 +15,8 @@ serpis-chat = { path = "crates/serpis-chat" }
 serpis-node = { path = "crates/serpis-node" }
 serpis = { path = "crates/serpis" }
 serpis-testkit = { path = "crates/serpis-testkit" }
+serpis-json = { path = "crates/serpis-json" }
+tikv-jemallocator = { version = "0.8", features = ["override_allocator_on_supported_platforms"] }
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

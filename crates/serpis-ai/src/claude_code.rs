@@ -132,7 +132,7 @@ async fn control(binary: &Path, request: Option<Value>) -> Result<Value> {
     }
     let answer = tokio::time::timeout(Duration::from_secs(60), async {
         while let Some(line) = lines.next_line().await? {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let Ok(v) = serpis_json::from_str::<Value>(&line) else { continue };
             if v["type"] == "control_response" && v.pointer("/response/request_id").and_then(Value::as_str) == Some(last.as_str()) {
                 return Ok(v);
             }

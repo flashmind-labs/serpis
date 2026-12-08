@@ -9,3 +9,4 @@ license.workspace = true
 serpis-ai.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serpis-json.workspace = true

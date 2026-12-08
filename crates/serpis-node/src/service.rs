@@ -40,7 +40,7 @@ fn record() -> PathBuf {
 
 /// The service installed for this node, if any.
 pub fn installed() -> Option<Installed> {
-    serde_json::from_str(&std::fs::read_to_string(record()).ok()?).ok()
+    serpis_json::from_str(&std::fs::read_to_string(record()).ok()?).ok()
 }
 
 /// The link the service runs.

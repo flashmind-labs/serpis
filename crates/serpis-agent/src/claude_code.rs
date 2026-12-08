@@ -572,7 +572,7 @@ impl Process {
         let mut out = BufReader::new(child.stdout.take().context("no stdout")?).lines();
         tokio::spawn(async move {
             while let Ok(Some(line)) = out.next_line().await {
-                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                if let Ok(v) = serpis_json::from_str::<Value>(&line)
                     && tx.send(v).is_err() {
                         break;
                     }

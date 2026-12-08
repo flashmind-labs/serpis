@@ -133,7 +133,7 @@ impl<S: Subscriber> Layer<S> for Keep {
         // A script's fields come as one, `data` (JSON): kept apart again.
         if e.metadata().target() == "lua"
             && let Some(i) = f.fields.iter().position(|(k, _)| k == "data")
-            && let Ok(serde_json::Value::Object(o)) = serde_json::from_str(&f.fields[i].1)
+            && let Ok(serde_json::Value::Object(o)) = serpis_json::from_str(&f.fields[i].1)
         {
             f.fields.remove(i);
             f.fields.extend(o.into_iter().map(|(k, v)| (k, v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))));

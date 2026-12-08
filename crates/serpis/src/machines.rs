@@ -330,7 +330,7 @@ fn search(ed: &mut Editor) {
         let main = main.clone();
         ed.rt.spawn(async move {
             let out = tokio::time::timeout(Duration::from_secs(5), tokio::process::Command::new(cmd).args(["status", "--json"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output()).await;
-            let found = out.ok().and_then(Result::ok).and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()).map(|s| tailscale_peers(&s)).unwrap_or_default();
+            let found = out.ok().and_then(Result::ok).and_then(|o| serpis_json::from_slice::<Value>(&o.stdout).ok()).map(|s| tailscale_peers(&s)).unwrap_or_default();
             main.send(move |ed| arrived(ed, found));
         });
     }

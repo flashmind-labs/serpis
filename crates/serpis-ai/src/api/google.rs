@@ -289,7 +289,7 @@ pub async fn stream_inner(resp: reqwest::Response, model: Model, opts: StreamOpt
     let mut current: Option<(usize, bool)> = None; // (content index, is_thinking)
     let mut counter = 0u32;
     for_each_sse(resp, &opts.cancel, |ev| {
-        let Ok(chunk) = serde_json::from_str::<Value>(&ev.data) else { return Ok(true) };
+        let Ok(chunk) = serpis_json::from_str::<Value>(&ev.data) else { return Ok(true) };
         if em.output.response_id.is_none() {
             em.output.response_id = chunk["responseId"].as_str().map(str::to_string);
         }

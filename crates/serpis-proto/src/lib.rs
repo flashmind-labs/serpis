@@ -401,7 +401,7 @@ mod tests {
             Entry::Info { text: "Compacted".into(), tone: Tone::MetaWarn },
         ];
         let s = Splice { from: 3, entries };
-        let back: Splice = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        let back: Splice = serpis_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
     }
 }

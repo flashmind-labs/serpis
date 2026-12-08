@@ -552,7 +552,7 @@ impl Process {
                 .next_line()
                 .await?
                 .context("Codex app-server stopped")?;
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            let Ok(value) = serpis_json::from_str::<Value>(&line) else {
                 continue;
             };
             if value["id"].as_u64() == Some(id) {
@@ -587,7 +587,7 @@ impl Process {
     }
 
     fn parse_line(&self, line: Option<String>) -> Option<Result<Value>> {
-        line.map(|line| serde_json::from_str(&line).map_err(|e| anyhow!(e)))
+        line.map(|line| serpis_json::from_str(&line).map_err(|e| anyhow!(e)))
     }
 }
 

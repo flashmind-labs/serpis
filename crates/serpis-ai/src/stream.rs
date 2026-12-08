@@ -195,7 +195,7 @@ pub fn parse_tool_call_arguments(json: &str) -> (Value, Option<String>) {
     if trimmed.is_empty() {
         return (Value::Object(Map::new()), None);
     }
-    match serde_json::from_str::<Value>(trimmed) {
+    match serpis_json::from_str::<Value>(trimmed) {
         Ok(Value::Object(m)) => (Value::Object(m), None),
         Ok(other) => (
             Value::Object(Map::new()),
@@ -221,7 +221,7 @@ pub fn parse_streaming_json(partial: &str) -> Value {
     if partial.trim().is_empty() {
         return Value::Object(Map::new());
     }
-    if let Ok(v) = serde_json::from_str::<Value>(partial) {
+    if let Ok(v) = serpis_json::from_str::<Value>(partial) {
         return v;
     }
     let mut stack: Vec<char> = Vec::new();
@@ -265,7 +265,7 @@ pub fn parse_streaming_json(partial: &str) -> Value {
         for c in stack.iter().rev() {
             t.push(*c);
         }
-        serde_json::from_str(&t).ok()
+        serpis_json::from_str(&t).ok()
     };
     if let Some(v) = close(&s) {
         return v;
@@ -466,7 +466,7 @@ pub fn retry_delay(error: &anyhow::Error, attempt: u32) -> Option<Duration> {
 
 /// Render an HTTP error body the way pi-ai does: status plus the provider's message when present.
 pub fn format_provider_error(status: u16, body: &str) -> String {
-    if let Ok(v) = serde_json::from_str::<Value>(body) {
+    if let Ok(v) = serpis_json::from_str::<Value>(body) {
         let msg = v
             .pointer("/error/message")
             .or_else(|| v.get("message"))

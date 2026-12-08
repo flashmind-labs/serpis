@@ -229,7 +229,7 @@ fn path_of(machine: Option<&str>, root: &str) -> PathBuf {
 }
 
 pub fn load(machine: Option<&str>, root: &str) -> Saved {
-    let mut saved: Saved = std::fs::read_to_string(path_of(machine, root)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut saved: Saved = std::fs::read_to_string(path_of(machine, root)).ok().and_then(|t| serpis_json::from_str(&t).ok()).unwrap_or_default();
     saved.comments.retain(|c| c.state == State::Draft);
     saved
 }

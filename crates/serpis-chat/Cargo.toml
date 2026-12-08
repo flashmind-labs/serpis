@@ -10,6 +10,7 @@ serpis-ai.workspace = true
 serpis-agent.workspace = true
 serpis-proto.workspace = true
 serde_json.workspace = true
+serpis-json.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 uuid.workspace = true

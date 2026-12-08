@@ -86,7 +86,7 @@ fn load(ed: &mut Editor) {
         return;
     }
     ed.challenges.loaded = true;
-    ed.challenges.runs = std::fs::read_to_string(store_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    ed.challenges.runs = std::fs::read_to_string(store_path()).ok().and_then(|t| serpis_json::from_str(&t).ok()).unwrap_or_default();
 }
 
 fn save(ed: &Editor) {

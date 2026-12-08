@@ -37,7 +37,7 @@ fn off_marker() -> PathBuf {
 
 /// Whether the indicator should show: `status-indicator`, from serpis's window or settings.json.
 pub fn enabled() -> bool {
-    let settings = std::fs::read_to_string(crate::node_dir().join("settings.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let settings = std::fs::read_to_string(crate::node_dir().join("settings.json")).ok().and_then(|t| serpis_json::from_str::<serde_json::Value>(&t).ok());
     !off_marker().exists() && settings.and_then(|s| s.get("status-indicator")?.as_bool()) != Some(false)
 }
 
@@ -105,7 +105,7 @@ async fn terminals_held(stream: UnixStream) -> Option<usize> {
             decoder.push(&buf[..n]);
             while let Some((kind, body)) = decoder.next().ok()? {
                 if kind == tag::REPLY
-                    && let Ok(Reply { id: 1, response: Response::Terminals { terminals } }) = serde_json::from_slice(&body)
+                    && let Ok(Reply { id: 1, response: Response::Terminals { terminals } }) = serpis_json::from_slice(&body)
                 {
                     return Some(terminals.len());
                 }

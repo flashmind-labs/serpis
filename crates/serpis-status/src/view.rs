@@ -22,7 +22,7 @@ pub struct Status {
 impl Status {
     /// None for anything that isn't the node's answer.
     pub fn parse(json: &str) -> Option<Status> {
-        let v: Value = serde_json::from_str(json).ok()?;
+        let v: Value = serpis_json::from_str(json).ok()?;
         let flag = |k: &str| v.get(k).and_then(Value::as_bool);
         let count = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
         Some(Status { node: flag("node")?, terminal_host: flag("terminal_host")?, chats: count("chats"), working: count("working"), terminals: count("terminals"), indicator: flag("indicator")? })

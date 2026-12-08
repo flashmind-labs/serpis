@@ -674,7 +674,7 @@ mod tests {
                 d.push(chunk);
                 while let Some((t, body)) = d.next().unwrap() {
                     assert_eq!(t, tag::CALL);
-                    got.push(serde_json::from_slice::<Call>(&body).unwrap());
+                    got.push(serpis_json::from_slice::<Call>(&body).unwrap());
                 }
             }
             assert_eq!(got, calls, "cut every {cut} bytes");
@@ -694,7 +694,7 @@ mod tests {
             let call = Call { id: 9, request };
             let json = serde_json::to_string(&call).unwrap();
             assert_eq!(json.matches("\"id\"").count(), 1, "{json}");
-            assert_eq!(serde_json::from_str::<Call>(&json).unwrap(), call);
+            assert_eq!(serpis_json::from_str::<Call>(&json).unwrap(), call);
         }
     }
 
@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn calls_read_as_documented() {
-        let c: Call = serde_json::from_str(r#"{"id":7,"op":"new","cwd":"~/src/app"}"#).unwrap();
+        let c: Call = serpis_json::from_str(r#"{"id":7,"op":"new","cwd":"~/src/app"}"#).unwrap();
         assert_eq!(c, Call { id: 7, request: Request::New { cwd: "~/src/app".into(), model: None, thinking: None, chat: None } });
         let r = serde_json::to_value(Reply { id: 7, response: Response::Chat { chat: "x".into() } }).unwrap();
         assert_eq!(r, serde_json::json!({"id": 7, "kind": "chat", "chat": "x"}));

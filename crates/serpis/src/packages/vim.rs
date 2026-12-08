@@ -444,7 +444,7 @@ fn ex(ed: &mut Editor, line: &str) {
         "model" => run(ed, "chat-select-model"),
         "set" => {
             if let Some((k, v)) = arg.split_once('=') {
-                let val = serde_json::from_str(v).unwrap_or(Value::String(v.to_string()));
+                let val = serpis_json::from_str(v).unwrap_or(Value::String(v.to_string()));
                 ed.set_var(k.trim(), val);
             }
         }

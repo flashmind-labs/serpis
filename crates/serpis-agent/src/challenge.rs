@@ -249,7 +249,7 @@ pub fn serve_mcp_stdio(report: &str) -> anyhow::Result<()> {
 
 /// The answer to one MCP message (None for a notification).
 pub fn mcp_reply(report: &str, line: &str) -> Option<Value> {
-    let msg: Value = match serde_json::from_str(line) {
+    let msg: Value = match serpis_json::from_str(line) {
         Ok(m) => m,
         Err(e) => return Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("{e}")}})),
     };

@@ -205,7 +205,7 @@ pub const MOVED_ENTRY: &str = "serpis-moved";
 /// machine continues there in another folder; its entries stay as they were.
 pub fn rehome(text: &str, cwd: &Path) -> anyhow::Result<(String, String)> {
     let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
-    let mut header: Value = serde_json::from_str(first)?;
+    let mut header: Value = serpis_json::from_str(first)?;
     if header.get("type").and_then(Value::as_str) != Some("session") {
         anyhow::bail!("not a session file");
     }
@@ -235,11 +235,11 @@ pub fn import(root: &Path, text: &str, cwd: &Path) -> anyhow::Result<PathBuf> {
 pub fn load(path: &Path) -> anyhow::Result<Loaded> {
     let text = std::fs::read_to_string(path)?;
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let header: Value = serde_json::from_str(lines.next().ok_or_else(|| anyhow::anyhow!("empty session"))?)?;
+    let header: Value = serpis_json::from_str(lines.next().ok_or_else(|| anyhow::anyhow!("empty session"))?)?;
     if header.get("type").and_then(Value::as_str) != Some("session") {
         anyhow::bail!("{} is not a session file", path.display());
     }
-    let entries: Vec<Value> = lines.filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let entries: Vec<Value> = lines.filter_map(|l| serpis_json::from_str(l).ok()).collect();
     let by_id: HashMap<&str, &Value> = entries.iter().filter_map(|e| Some((e.get("id")?.as_str()?, e))).collect();
     // Version 1 files have no tree: every entry follows the previous one.
     let tree = entries.iter().any(|e| e.get("parentId").is_some());
@@ -360,7 +360,7 @@ pub fn info(path: &Path) -> Option<Info> {
     let meta = std::fs::metadata(path).ok()?;
     let f = std::fs::File::open(path).ok()?;
     let mut lines = std::io::BufReader::new(f).lines();
-    let header: Value = serde_json::from_str(&lines.next()?.ok()?).ok()?;
+    let header: Value = serpis_json::from_str(&lines.next()?.ok()?).ok()?;
     if header.get("type").and_then(Value::as_str) != Some("session") {
         return None;
     }
@@ -387,7 +387,7 @@ pub fn info(path: &Path) -> Option<Info> {
                 i.messages += 1;
             }
             if user {
-                if let Some(m) = serde_json::from_str::<Value>(&line).ok().and_then(|v| v.get("message").cloned()) {
+                if let Some(m) = serpis_json::from_str::<Value>(&line).ok().and_then(|v| v.get("message").cloned()) {
                     let t = user_text(&m);
                     if i.first_prompt.is_empty() {
                         i.first_prompt = t.clone();
@@ -396,11 +396,11 @@ pub fn info(path: &Path) -> Option<Info> {
                 }
             }
         } else if head.contains("\"type\":\"session_info\"") {
-            i.name = serde_json::from_str::<Value>(&line).ok().and_then(|v| v.get("name")?.as_str().map(str::to_string)).filter(|n| !n.is_empty());
+            i.name = serpis_json::from_str::<Value>(&line).ok().and_then(|v| v.get("name")?.as_str().map(str::to_string)).filter(|n| !n.is_empty());
         } else if head.contains("\"customType\":\"serpis-moved\"") {
-            i.moved_to = serde_json::from_str::<Value>(&line).ok().and_then(|v| v.pointer("/data/to")?.as_str().map(str::to_string));
+            i.moved_to = serpis_json::from_str::<Value>(&line).ok().and_then(|v| v.pointer("/data/to")?.as_str().map(str::to_string));
         } else if head.contains("\"type\":\"model_change\"") {
-            i.model = serde_json::from_str::<Value>(&line).ok().and_then(|v| v.get("modelId")?.as_str().map(str::to_string));
+            i.model = serpis_json::from_str::<Value>(&line).ok().and_then(|v| v.get("modelId")?.as_str().map(str::to_string));
         }
     }
     Some(i)
@@ -642,7 +642,7 @@ mod tests {
         fn floats_in_tool_arguments_survive_the_session_file() {
             // Without serde_json's float_roundtrip this came back as 2.503507547925745e58.
             let v = json!({"f": 2.5035075479257447e58});
-            let back: Value = serde_json::from_str(&v.to_string()).unwrap();
+            let back: Value = serpis_json::from_str(&v.to_string()).unwrap();
             assert_eq!(back.to_string(), v.to_string());
         }
 

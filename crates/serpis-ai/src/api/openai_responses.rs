@@ -101,7 +101,7 @@ pub fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                 for block in &a.content {
                     match block {
                         AssistantContent::Thinking { thinking_signature, .. } => {
-                            if let Some(item) = thinking_signature.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+                            if let Some(item) = thinking_signature.as_deref().and_then(|s| serpis_json::from_str::<Value>(s).ok()) {
                                 if item.is_object() {
                                     items.push(item);
                                 }
@@ -109,7 +109,7 @@ pub fn convert_messages(model: &Model, ctx: &Context) -> Vec<Value> {
                         }
                         AssistantContent::Text { text, text_signature } => {
                             let sig = text_signature.as_deref().and_then(|s| {
-                                serde_json::from_str::<Value>(s)
+                                serpis_json::from_str::<Value>(s)
                                     .ok()
                                     .filter(Value::is_object)
                                     .or_else(|| Some(json!({"id": s})))
@@ -252,7 +252,7 @@ pub async fn stream_inner(resp: reqwest::Response, model: Model, opts: StreamOpt
     let mut slots: HashMap<u64, Slot> = HashMap::new();
     let mut terminal = false;
     for_each_sse(resp, &opts.cancel, |ev| {
-        let Ok(e) = serde_json::from_str::<Value>(&ev.data) else { return Ok(true) };
+        let Ok(e) = serpis_json::from_str::<Value>(&ev.data) else { return Ok(true) };
         let oi = e["output_index"].as_u64().unwrap_or(0);
         let delta = e["delta"].as_str().unwrap_or("");
         match e["type"].as_str().unwrap_or("") {

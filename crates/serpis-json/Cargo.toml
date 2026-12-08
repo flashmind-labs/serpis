@@ -1,0 +1,11 @@
+[package]
+name = "serpis-json"
+description = "JSON parsing for serpis: simd-json, with serde_json's types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+simd-json = { version = "0.19", features = ["big-int-as-float"] }

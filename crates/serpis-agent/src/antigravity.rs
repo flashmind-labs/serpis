@@ -166,7 +166,7 @@ impl Antigravity {
                     Some(ahead) => ahead,
                     None => tokio::select! {
                         line = p.lines.next_line() => match line {
-                            Ok(Some(l)) => match serde_json::from_str::<Value>(&l) {
+                            Ok(Some(l)) => match serpis_json::from_str::<Value>(&l) {
                                 Ok(v) => v,
                                 Err(_) => continue,
                             },
@@ -539,7 +539,7 @@ impl Process {
                 Some(ahead) => ahead,
                 None => tokio::select! {
                     line = tokio::time::timeout(QUIET, self.lines.next_line()) => match line {
-                        Ok(Ok(Some(l))) => match serde_json::from_str::<Value>(&l) {
+                        Ok(Ok(Some(l))) => match serpis_json::from_str::<Value>(&l) {
                             Ok(v) => v,
                             Err(_) => continue,
                         },
@@ -598,7 +598,7 @@ impl Process {
             } else {
                 tokio::select! {
                     line = self.lines.next_line() => match line? {
-                        Some(l) => match serde_json::from_str::<Value>(&l) {
+                        Some(l) => match serpis_json::from_str::<Value>(&l) {
                             Ok(v) => Some(v),
                             Err(_) => continue,
                         },
@@ -791,7 +791,7 @@ impl Process {
                 .next_line()
                 .await?
                 .context("Antigravity ACP stopped")?;
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            let Ok(value) = serpis_json::from_str::<Value>(&line) else {
                 continue;
             };
             if value["id"].as_u64() == Some(id) {

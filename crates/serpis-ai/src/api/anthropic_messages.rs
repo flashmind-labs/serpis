@@ -562,7 +562,7 @@ pub async fn stream_inner(resp: reqwest::Response, model: Model, ctx: Context, o
 
     let mut events = EventReader::new(&model, oauth.then(|| ctx.tools.clone()));
     for_each_sse(resp, &opts.cancel, |ev| {
-        let Ok(data) = serde_json::from_str::<Value>(&ev.data) else { return Ok(true) };
+        let Ok(data) = serpis_json::from_str::<Value>(&ev.data) else { return Ok(true) };
         let ty = data["type"].as_str().unwrap_or(ev.event.as_deref().unwrap_or("")).to_string();
         events.handle(&ty, &data, em)?;
         Ok(true)

@@ -172,7 +172,7 @@ pub struct Registry {
 fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<Option<T>> {
     match std::fs::read_to_string(path) {
         Ok(s) => Ok(Some(
-            serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))?,
+            serpis_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))?,
         )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
@@ -558,7 +558,7 @@ async fn fetch_catalog(provider: &str) -> Result<Vec<Model>> {
         .send()
         .await?
         .error_for_status()?;
-    let v: Value = resp.json().await?;
+    let v: Value = serpis_json::from_slice(&resp.bytes().await?)?;
     let list = match v {
         Value::Array(a) => a,
         Value::Object(mut o) => match o.remove("models") {

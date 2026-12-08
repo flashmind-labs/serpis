@@ -232,7 +232,7 @@ async fn connection(stream: tokio::net::UnixStream, client: u64, tx: mpsc::Sende
         decoder.push(&buf[..n]);
         loop {
             match decoder.next() {
-                Ok(Some((tag::CALL, body))) => match serde_json::from_slice::<Call>(&body) {
+                Ok(Some((tag::CALL, body))) => match serpis_json::from_slice::<Call>(&body) {
                     Ok(mut call) if is_terminal(&call.request) => {
                         if let Request::NewTerminal { cwd, .. } = &mut call.request {
                             *cwd = from_home(cwd).to_string_lossy().into_owned();
@@ -302,7 +302,7 @@ fn terminal_link(control: tmpsc::Sender<Vec<u8>>, data: tmpsc::Sender<Vec<u8>>) 
                 let message = format!("this machine's terminals can't be reached: {e:#}");
                 while let Some(f) = to_host.recv().await {
                     if f.first() == Some(&tag::CALL)
-                        && let Ok(call) = serde_json::from_slice::<Call>(&f[5..])
+                        && let Ok(call) = serpis_json::from_slice::<Call>(&f[5..])
                     {
                         let _ = control.send(wire::encode(tag::REPLY, &Reply { id: call.id, response: Response::Error { message: message.clone() } })).await;
                     }
@@ -350,7 +350,7 @@ fn terminal_link(control: tmpsc::Sender<Vec<u8>>, data: tmpsc::Sender<Vec<u8>>) 
                         }
                     }
                     // The answers to this link's own repaint asks (id 0) are the link's.
-                    tag::REPLY if serde_json::from_slice::<Reply>(&body).is_ok_and(|r| r.id == 0) => {}
+                    tag::REPLY if serpis_json::from_slice::<Reply>(&body).is_ok_and(|r| r.id == 0) => {}
                     _ => {
                         if control.send(wire::frame(t, &body)).await.is_err() {
                             break 'read;
@@ -389,7 +389,7 @@ impl Settings {
     fn reload(&mut self) {
         self.modified = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
         self.vars = match std::fs::read_to_string(&self.path) {
-            Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(text) => match serpis_json::from_str::<Value>(&text) {
                 Ok(Value::Object(o)) => o,
                 Ok(_) | Err(_) => {
                     tracing::warn!("{} isn't a JSON object of settings; ignoring it", self.path.display());
@@ -913,10 +913,10 @@ impl Node {
     /// Answer a call; true when it asked the node to stop.
     fn call(&mut self, client: u64, body: &[u8]) -> bool {
         tracing::debug!("client {client}: {}", String::from_utf8_lossy(&body[..body.len().min(160)]));
-        let call: Call = match serde_json::from_slice(body) {
+        let call: Call = match serpis_json::from_slice(body) {
             Ok(c) => c,
             Err(e) => {
-                let id = serde_json::from_slice::<Value>(body).ok().and_then(|v| v["id"].as_u64()).unwrap_or(0);
+                let id = serpis_json::from_slice::<Value>(body).ok().and_then(|v| v["id"].as_u64()).unwrap_or(0);
                 let message = format!("serpis-node {} (protocol {}) can't read that call: {e}", crate::VERSION, wire::VERSION);
                 self.reply(client, id, Response::Error { message });
                 return false;
@@ -1492,7 +1492,7 @@ impl Node {
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
             std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
         };
-        let read = |path: &Path| std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_else(|| json!({}));
+        let read = |path: &Path| std::fs::read_to_string(path).ok().and_then(|t| serpis_json::from_str::<Value>(&t).ok()).unwrap_or_else(|| json!({}));
         let mut added = Vec::new();
         if !auth.is_empty() {
             let mut have = read(&self.registry.auth_file_path());
@@ -1571,7 +1571,7 @@ impl Node {
     fn reopen(&mut self) {
         let text = std::fs::read_to_string(&self.open_file).unwrap_or_default();
         let stopped = std::fs::metadata(&self.open_file).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok());
-        let opened: Vec<Opened> = serde_json::from_str(&text).unwrap_or_default();
+        let opened: Vec<Opened> = serpis_json::from_str(&text).unwrap_or_default();
         let open: Vec<OpenChat> = opened.into_iter().map(|o| match o {
             Opened::Chat(c) => c,
             Opened::Path(path) => OpenChat { path, running: false, cut: 0, stopped: false },

@@ -248,7 +248,7 @@ pub fn convert_messages(model: &Model, ctx: &Context, compat: &Compat) -> Vec<Va
                     .collect();
                 let reasoning_details: Option<Value> = thinking
                     .iter()
-                    .filter_map(|(_, sig)| sig.and_then(|s| serde_json::from_str::<Value>(s).ok()).filter(Value::is_array))
+                    .filter_map(|(_, sig)| sig.and_then(|s| serpis_json::from_str::<Value>(s).ok()).filter(Value::is_array))
                     .next();
                 let non_empty: Vec<_> = thinking.iter().filter(|(t, _)| !t.trim().is_empty()).collect();
                 if !non_empty.is_empty() {
@@ -700,7 +700,7 @@ pub async fn stream_inner(resp: reqwest::Response, model: Model, opts: StreamOpt
         if ev.data.trim() == "[DONE]" {
             return Ok(false);
         }
-        let Ok(chunk) = serde_json::from_str::<Value>(&ev.data) else { return Ok(true) };
+        let Ok(chunk) = serpis_json::from_str::<Value>(&ev.data) else { return Ok(true) };
         if let Some(err) = chunk.get("error") {
             let message = err.get("message").and_then(Value::as_str).unwrap_or(&err.to_string()).to_string();
             let status = err.get("code").and_then(|c| c.as_u64().or_else(|| c.as_str()?.parse().ok()));
