@@ -281,6 +281,9 @@ pub struct Completed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreshRun {
     pub report_entry: Option<usize>,
+    /// Transcript length in the author chat when the fresh examiner was launched (used to
+    /// advance the nudge baseline even when no prior report was targeted).
+    pub at: Option<usize>,
     pub examiner: String,
     pub model: Option<String>,
     pub mode: Mode,
@@ -640,8 +643,11 @@ pub fn change_prompt(note: &str) -> String {
     }
 }
 
+const APPLY_CHANGES_PREFIX: &str = "From the Whiteboard Defense, please make these changes to the code:";
+
 pub fn apply_changes_prompt(items: &[String]) -> String {
-    let mut out = String::from("From the Whiteboard Defense, please make these changes to the code:\n");
+    let mut out = String::from(APPLY_CHANGES_PREFIX);
+    out.push('\n');
     for item in items {
         out.push_str(&format!("\n- {item}"));
     }
@@ -814,6 +820,7 @@ fn marks(custom: &[(String, Value)]) -> Marks {
                 if !examiner.is_empty() {
                     m.fresh_runs.push(FreshRun {
                         report_entry: v["entry"].as_u64().map(|e| e as usize),
+                        at: v["at"].as_u64().map(|e| e as usize),
                         examiner,
                         model: v["model"].as_str().map(str::to_string),
                         mode: v["mode"].as_str().and_then(Mode::parse).unwrap_or_default(),
@@ -1025,6 +1032,18 @@ pub fn analyze(
         None
     };
 
+    // True when report `re` is the direct reply to an `Apply changes` handoff from a defense.
+    let is_apply_changes_report = |re: usize| {
+        entries[..re]
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Entry::User { text, queued: false, .. } => Some(text.trim_start().starts_with(APPLY_CHANGES_PREFIX)),
+                _ => None,
+            })
+            .unwrap_or(false)
+    };
+
     // Checkpoint nudge: only when enabled, idle, not in PoC mode, not a fresh examiner itself,
     // no active defense, and nudge_mode != "off".
     let nudge = if enabled && !running && !poc && source.is_none() && active.is_none() && nudge_mode != "off" {
@@ -1036,12 +1055,48 @@ pub fn analyze(
             if dismissed.contains(&re) || already_defended {
                 return None;
             }
-            let since = last_defense_end_entry;
+            // Baseline for counting NEW work: the latest resolved point before `re` (completed or
+            // closed in-chat defense, fresh examiner defense, dismissed nudge, or an earlier
+            // `Apply changes` report whose edits came from a defense the person just completed).
+            let mut baseline: Option<usize> = (last_defense_end_entry > 0).then_some(last_defense_end_entry);
+            let mut bump = |pt: usize| {
+                if pt < re {
+                    baseline = Some(baseline.map_or(pt, |b| b.max(pt)));
+                }
+            };
+            for r in &fresh_runs {
+                if let Some(e) = r.report_entry {
+                    bump(e);
+                }
+                if let Some(at) = r.at {
+                    bump(at.saturating_sub(1));
+                }
+            }
+            for &d in &dismissed {
+                bump(d);
+            }
+            for &(prev_re, _) in reports {
+                if prev_re < re && is_apply_changes_report(prev_re) {
+                    bump(prev_re);
+                }
+            }
+            let start = baseline.map_or(0, |b| b + 1);
+            // Paths already edited before the baseline: re-editing an already-defended sensitive
+            // file during follow-up tweaks shouldn't re-trigger the 1-edit sensitive-domain nudge.
+            let prior_paths: HashSet<String> = entries
+                .iter()
+                .take(start)
+                .filter_map(|e| match e {
+                    Entry::Tool { name, args, .. } if is_edit_tool(name) => Some(extract_tool_paths(args)),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
             let mut edits = 0usize;
             let mut tools = 0usize;
             let mut touched: Vec<String> = Vec::new();
             let mut seen_paths: HashSet<String> = HashSet::new();
-            for entry in entries.iter().take(re).skip(since) {
+            for entry in entries.iter().take(re).skip(start) {
                 if let Entry::Tool { name, args, .. } = entry {
                     tools += 1;
                     if is_edit_tool(name) {
@@ -1055,11 +1110,12 @@ pub fn analyze(
                 }
             }
             let files = touched.len();
-            let sensitive = detect_sensitive(&touched, text, sensitive_extra);
+            let new_touched: Vec<String> = touched.iter().filter(|p| !prior_paths.contains(*p)).cloned().collect();
+            let sensitive = detect_sensitive(&new_touched, text, sensitive_extra);
             if let Some(reason) = report_flag(text) {
                 return Some(Nudge { entry: re, reason, agent_suggested: true, edits, files, tools, sensitive });
             }
-            if nudge_mode != "auto" {
+            if nudge_mode != "auto" || is_apply_changes_report(re) {
                 return None;
             }
             let threshold = threshold.max(1);
@@ -1169,11 +1225,13 @@ pub fn start_fresh(ed: &mut Editor, source_buf: BufferId, mut opts: Options) -> 
         m.name = title;
     }
     ed.with_buffer_as::<ChatBuffer, _>(source_buf, |c, _| {
+        let at = c.entry_count();
         c.append_entry(
             ENTRY,
             json!({
                 "kind": "fresh",
                 "entry": report_entry,
+                "at": at,
                 "examiner": examiner_chat,
                 "model": model,
                 "mode": mode.as_str(),
@@ -1750,5 +1808,81 @@ mod tests {
         assert_eq!(parse_questions(&json!(0)), None);
         assert_eq!(parse_questions(&json!(5)), Some(5));
         assert_eq!(parse_questions(&json!(99)), Some(10));
+    }
+
+    #[test]
+    fn nudge_does_not_retrigger_after_dismiss_fresh_defense_or_apply_changes() {
+        let report1 = "Done: updated helper.\n\n## Changed\n- Touched a, b, c.\n";
+        let report2 = "Done: small follow-up tweak.\n\n## Changed\n- Tweaked one line.\n";
+
+        // 1. After dismissing a nudge (`Not now`), a small follow-up report doesn't re-count old edits.
+        let entries = vec![
+            tool("edit", json!({"path": "src/a.rs"})),
+            tool("edit", json!({"path": "src/b.rs"})),
+            tool("edit", json!({"path": "src/c.rs"})),
+            assistant(report1),
+            user("Rename that variable."),
+            tool("edit", json!({"path": "src/a.rs"})),
+            assistant(report2),
+        ];
+        let dismissed = vec![(ENTRY.into(), json!({"kind": "dismiss", "entry": 3}))];
+        let st = state(&entries, &dismissed, &[(3, report1.into()), (6, report2.into())], "auto", &[]);
+        assert_eq!(st.nudge, None, "dismissal must advance baseline past entry 3");
+
+        // 2. After a fresh examiner defense, a small follow-up in the author chat doesn't re-count old edits.
+        let fresh = vec![(ENTRY.into(), json!({"kind": "fresh", "entry": 3, "at": 4, "examiner": "ex1", "mode": "defense", "questions": "auto"}))];
+        let st_fresh = state(&entries, &fresh, &[(3, report1.into()), (6, report2.into())], "auto", &[]);
+        assert_eq!(st_fresh.nudge, None, "fresh defense must advance baseline past entry 3");
+
+        // 3. Re-editing an already-defended sensitive file (1 tweak) doesn't re-trigger sensitive_hit,
+        //    whereas touching a brand-new sensitive file DOES nudge.
+        let auth_report = "Done: updated jwt.\n";
+        let q1 = "## Whiteboard 1/1 · Tradeoff\n\nWhy short TTL?";
+        let end = "**Verdict:** Solid — limits replay window.\n\n## Whiteboard Defense: Ready\n\nClear.\n";
+        let entries_same = vec![
+            tool("edit", json!({"path": "src/auth/jwt.rs"})),
+            assistant(auth_report),
+            user("/skill:whiteboard"),
+            assistant(q1),
+            user("Limits replay."),
+            assistant(end),
+            user("Tighten comment in jwt.rs"),
+            tool("edit", json!({"path": "src/auth/jwt.rs"})),
+            assistant(report2),
+        ];
+        let st_same = state(&entries_same, &[], &[(1, auth_report.into()), (8, report2.into())], "auto", &[]);
+        assert_eq!(st_same.nudge, None, "re-editing an already-defended sensitive file shouldn't re-nag on 1 edit");
+
+        let mut entries_new_sens = entries_same.clone();
+        entries_new_sens[7] = tool("edit", json!({"path": "src/crypto/signing.rs"}));
+        let st_new = state(&entries_new_sens, &[], &[(1, auth_report.into()), (8, report2.into())], "auto", &[]);
+        assert!(st_new.nudge.as_ref().is_some_and(|n| n.sensitive.contains(&"crypto".to_string())));
+
+        // 4. An `Apply changes` turn (even with 4 edits) doesn't immediately re-nudge, and its edits
+        //    don't leak into the next small follow-up either.
+        let apply = apply_changes_prompt(&["Return 200 on duplicate deliveries.".into()]);
+        let entries_apply = vec![
+            tool("edit", json!({"path": "src/a.rs"})),
+            assistant(auth_report),
+            user("/skill:whiteboard"),
+            assistant(q1),
+            user("Should return 200."),
+            assistant(end),
+            user(&apply),
+            tool("edit", json!({"path": "src/x.rs"})),
+            tool("edit", json!({"path": "src/y.rs"})),
+            tool("edit", json!({"path": "src/z.rs"})),
+            tool("edit", json!({"path": "src/w.rs"})),
+            assistant(report1),
+        ];
+        let st_apply = state(&entries_apply, &[], &[(1, auth_report.into()), (11, report1.into())], "auto", &[]);
+        assert_eq!(st_apply.nudge, None, "Apply changes reply shouldn't immediately nudge");
+
+        let mut entries_after_apply = entries_apply;
+        entries_after_apply.push(user("One tiny doc tweak."));
+        entries_after_apply.push(tool("edit", json!({"path": "src/x.rs"})));
+        entries_after_apply.push(assistant(report2));
+        let st_after = state(&entries_after_apply, &[], &[(1, auth_report.into()), (11, report1.into()), (14, report2.into())], "auto", &[]);
+        assert_eq!(st_after.nudge, None, "edits from Apply changes shouldn't leak into the next small follow-up");
     }
 }
