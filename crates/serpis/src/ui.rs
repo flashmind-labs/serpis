@@ -41,7 +41,8 @@ pub fn draw(ui: &mut egui::Ui, ed: &mut Editor) {
         // Flush with the window edge, on the app background like a native sidebar.
         let side = Rect::from_min_max(full.min, egui::pos2(full.left() + w, full.bottom() - echo_h));
         body.min.x = side.right() + GAP / 2.0;
-        ed.timed(|_| "sidebar".into(), |ed| crate::sidebar::draw(ui, ed, side));
+        let acts = ed.timed(|_| "sidebar".into(), |ed| crate::sidebar::draw(ui, ed, side));
+        crate::sidebar::apply(ed, acts);
         crate::sidebar::draw_handle(ui, ed, Rect::from_min_max(egui::pos2(side.right(), side.top()), egui::pos2(body.left(), side.bottom())));
     } else {
         ed.sidebar.focused = false;

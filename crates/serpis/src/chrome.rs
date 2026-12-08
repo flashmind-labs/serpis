@@ -62,14 +62,10 @@ pub fn text(p: &egui::Painter, pos: Pos2, s: &str, font: FontId, color: Color32,
         return 0.0;
     }
     if g.size().x > max_w {
-        let chars: Vec<char> = s.chars().collect();
-        let (mut lo, mut hi) = (0, chars.len());
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            let w = p.layout_no_wrap(format!("{}…", chars[..mid].iter().collect::<String>()), font.clone(), color).size().x;
-            if w <= max_w { lo = mid } else { hi = mid - 1 }
-        }
-        g = p.layout_no_wrap(format!("{}…", chars[..lo].iter().collect::<String>().trim_end()), font, color);
+        let ellipsis = p.layout_no_wrap("…".into(), font.clone(), color).size().x;
+        let fit = g.rows.first().map_or(0, |r| r.row.glyphs.iter().take_while(|c| r.pos.x + c.pos.x + c.advance_width + ellipsis <= max_w).count());
+        let cut: String = s.chars().take(fit).collect();
+        g = p.layout_no_wrap(format!("{}…", cut.trim_end()), font, color);
     }
     let w = g.size().x;
     p.galley(egui::pos2(pos.x, pos.y - g.size().y / 2.0), g, color);

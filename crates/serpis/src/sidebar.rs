@@ -1258,8 +1258,8 @@ pub fn install(ed: &mut Editor) {
 // Drawing
 // ---------------------------------------------------------------------------------------------
 
-/// Something a row asked for this frame (applied after drawing).
-enum Act {
+/// Something a row asked for this frame (applied after drawing, by [`apply`]).
+pub enum Act {
     Open(BufferId),
     OpenPin(crate::pins::Pin),
     Unpin(crate::pins::Pin),
@@ -1310,8 +1310,9 @@ fn status_line(it: &Item) -> String {
     }
 }
 
-/// Paint the sidebar into `rect`: a flush panel on the app background.
-pub fn draw(ui: &mut egui::Ui, ed: &mut Editor, rect: Rect) {
+/// Paint the sidebar into `rect`: a flush panel on the app background. Returns what its rows
+/// asked for, for [`apply`].
+pub fn draw(ui: &mut egui::Ui, ed: &mut Editor, rect: Rect) -> Vec<Act> {
     use crate::chrome;
     let theme = ed.theme.clone();
     let t = &theme;
@@ -1414,10 +1415,16 @@ pub fn draw(ui: &mut egui::Ui, ed: &mut Editor, rect: Rect) {
     let mut any_working = false;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list_rect).id_salt("sidebar-list"));
     child.set_clip_rect(list_rect);
-    let projects = if query.is_empty() { projects(ed) } else { Vec::new() };
-    let pinned = if query.is_empty() { crate::pins::list(ed) } else { Vec::new() };
-    let found = if query.is_empty() { Vec::new() } else { search(ed, &query) };
-    let found_sessions = if query.is_empty() { Vec::new() } else { search_sessions(ed, &query) };
+    let (projects, pinned, found, found_sessions) = ed.timed(
+        |_| "sidebar model".into(),
+        |ed| {
+            if query.is_empty() {
+                (projects(ed), crate::pins::list(ed), Vec::new(), Vec::new())
+            } else {
+                (Vec::new(), Vec::new(), search(ed, &query), search_sessions(ed, &query))
+            }
+        },
+    );
     let roots: Vec<PathBuf> = projects.iter().filter(|p| p.git).filter_map(|p| p.root.clone()).collect();
     refresh_git(ed, &roots, false);
     crate::session_ui::scan_then(ed, false, |_| {});
@@ -1851,9 +1858,26 @@ pub fn draw(ui: &mut egui::Ui, ed: &mut Editor, rect: Rect) {
     if ed.sidebar.selected >= ed.sidebar.rows.len() {
         ed.sidebar.selected = ed.sidebar.rows.len().saturating_sub(1);
     }
+    acts
+}
 
+fn act_name(ed: &Editor, a: &Act) -> String {
+    match a {
+        Act::Open(id) => format!("sidebar: open {}", ed.buffer_display_name(*id)),
+        Act::OpenPin(pin) => format!("sidebar: open pinned {}", pin.id),
+        Act::Unpin(_) => "sidebar: unpin".into(),
+        Act::Select(_) => "sidebar: select".into(),
+        Act::Toggle(_) => "sidebar: fold".into(),
+        Act::Resume(p) => format!("sidebar: resume {}", p.file_name().map(|f| f.to_string_lossy()).unwrap_or_default()),
+        Act::Focus => "sidebar: focus".into(),
+        Act::Run(cmd, _) => format!("sidebar: {cmd}"),
+    }
+}
+
+pub fn apply(ed: &mut Editor, acts: Vec<Act>) {
     for a in acts {
-        match a {
+        let name = act_name(ed, &a);
+        ed.timed(|_| name, |ed| match a {
             Act::Open(id) => ed.open_buffer(id),
             Act::OpenPin(pin) => crate::pins::open(ed, &pin),
             Act::Unpin(pin) => {
@@ -1868,7 +1892,7 @@ pub fn draw(ui: &mut egui::Ui, ed: &mut Editor, rect: Rect) {
             }
             Act::Focus => focus(ed),
             Act::Run(cmd, params) => crate::mouse::run_action(ed, (cmd, params)),
-        }
+        });
     }
 }
 
