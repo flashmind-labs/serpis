@@ -107,6 +107,11 @@ pub fn whiteboard_rule(skills: &[Skill], nudge: &str) -> Option<String> {
     )
 }
 
+/// The rules serpis adds for its skills, in order: [`report_rule`], then [`whiteboard_rule`].
+pub fn rules(skills: &[Skill], also: &HashSet<String>, nudge: &str) -> Vec<String> {
+    report_rule(skills, also).into_iter().chain(whiteboard_rule(skills, nudge)).collect()
+}
+
 /// Every skill the places hold, the first of each name kept.
 pub fn discover(p: &Places) -> Vec<Skill> {
     let mut found = Vec::new();

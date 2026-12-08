@@ -5,7 +5,7 @@
 --    RET starts an in-chat defense grounded in `git diff`, rendering question/verdict/summary cards.
 -- 4. A `MISALIGNED` verdict + `## Changes wanted` summary surfaces the one-click `Apply changes`
 --    handoff bar above the composer, which sends the requested fixes to the agent.
--- 5. Fresh-agent mode opens a read-only `*whiteboard*` examiner chat on another model, `Explain`
+-- 5. Fresh-agent mode opens a `*whiteboard*` examiner chat on another model, `Explain`
 --    finishes it, and the outcome propagates back to the author chat's report.
 local T = dofile(os.getenv("SERPIS_TEST_DIR") .. "/lib.lua")
 local d = serpis.debug

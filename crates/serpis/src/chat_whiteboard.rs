@@ -6,7 +6,7 @@
 //! does this fail?").
 //!
 //! Runs either in the same chat (keeps the prompt cache warm, remembers rejected alternatives,
-//! works on local and remote chats) or in a fresh read-only examiner chat (optionally on another
+//! works on local and remote chats) or in a fresh examiner chat (optionally on another
 //! vendor's model to eliminate author blind spots). Both ground questions in the real `git diff`.
 //!
 //! Triggered on demand (Defend on a report, `chat-whiteboard`, or `/skill:whiteboard`), or
@@ -30,15 +30,17 @@ use crate::theme::Face;
 /// session file so it survives restarts and remote chats.
 pub const ENTRY: &str = "serpis-whiteboard";
 
-/// Built-in high-risk domains checked against touched file paths and report text when
-/// `chat-whiteboard-nudge` is `"auto"`.
+/// Built-in high-risk domains, when `chat-whiteboard-nudge` is `"auto"`: each a word (or its
+/// plural, -s or -es) of an edited file's path, split at anything not a letter or digit. Whole words only,
+/// so `author.rs`, `block.rs` and `Cargo.lock` don't count; words this codebase uses for other
+/// things (session, token, shell, checkout) aren't in the lists.
 const BUILTIN_SENSITIVE: &[(&str, &[&str])] = &[
-    ("auth", &["auth", "oauth", "jwt", "session", "acl", "rbac", "permission", "login", "passwd", "password"]),
-    ("crypto", &["crypto", "secret", "token", "cipher", "tls", "cert", "hmac", "signing"]),
-    ("migrations/data", &["migration", "migrate", "schema", ".sql", "postgres", "sqlite", "mysql", "database", "/db/"]),
-    ("concurrency", &["lock", "mutex", "rwlock", "atomic", "queue", "worker", "race", "concurren", "semaphore", "deadlock"]),
-    ("payments", &["billing", "payment", "stripe", "checkout", "invoice", "ledger"]),
-    ("exec/sandbox", &["sandbox", "shell", "ssh", "policy", "firewall", "proxy"]),
+    ("auth", &["auth", "authn", "authz", "oauth", "oauth2", "jwt", "acl", "rbac", "permission", "login", "passwd", "password"]),
+    ("crypto", &["crypto", "secret", "cipher", "tls", "cert", "hmac", "signing", "encrypt", "decrypt"]),
+    ("migrations/data", &["migration", "migrate", "schema", "sql", "postgres", "sqlite", "mysql", "database", "db"]),
+    ("concurrency", &["mutex", "rwlock", "atomic", "semaphore", "deadlock", "concurrency", "concurrent"]),
+    ("payments", &["billing", "payment", "stripe", "invoice", "ledger"]),
+    ("exec/sandbox", &["sandbox", "seccomp", "firewall"]),
 ];
 
 /// How the agent conducts the defense.
@@ -124,15 +126,16 @@ impl Verdict {
         }
     }
 
+    /// One of the five words skills/whiteboard gives (any case, maybe in `**` or backticks),
+    /// at the start of `s`.
     pub fn parse(s: &str) -> Option<Self> {
-        let lower = s.trim().to_lowercase();
-        let word = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').next().unwrap_or("");
-        match word {
-            "solid" | "strong" | "correct" | "accurate" | "good" | "clear" => Some(Verdict::Solid),
-            "partial" | "partly" | "close" | "mostly" => Some(Verdict::Partial),
-            "gap" | "missed" | "missing" | "unclear" | "incorrect" => Some(Verdict::Gap),
-            "misaligned" | "mismatch" | "diverged" | "conflict" => Some(Verdict::Misaligned),
-            "explained" | "skipped" | "skip" | "reviewed" => Some(Verdict::Explained),
+        let word = s.trim_start().trim_start_matches(['*', '`']).split(|c: char| !c.is_ascii_alphabetic()).next()?;
+        match word.to_ascii_lowercase().as_str() {
+            "solid" => Some(Verdict::Solid),
+            "partial" => Some(Verdict::Partial),
+            "gap" => Some(Verdict::Gap),
+            "misaligned" => Some(Verdict::Misaligned),
+            "explained" => Some(Verdict::Explained),
             _ => None,
         }
     }
@@ -171,17 +174,13 @@ impl Outcome {
         }
     }
 
+    /// One of the three outcomes skills/whiteboard gives (any case), at the start of `s`. Also
+    /// reads back [`Outcome::name`].
     pub fn parse(s: &str) -> Option<Self> {
-        let lower = s.trim().trim_matches('*').trim().to_lowercase();
-        if lower.starts_with("changes wanted") || lower.starts_with("changes requested") || lower.starts_with("misaligned") || lower.starts_with("not ready") {
-            Some(Outcome::ChangesWanted)
-        } else if lower.starts_with("needs review") || lower.starts_with("partly ready") || lower.starts_with("partial") || lower.starts_with("gaps") {
-            Some(Outcome::NeedsReview)
-        } else if lower.starts_with("ready") || lower.starts_with("solid") || lower.starts_with("passed") || lower.starts_with("clear") {
-            Some(Outcome::Ready)
-        } else {
-            None
-        }
+        let lower = s.trim().trim_matches(['*', '`']).trim().to_lowercase();
+        [Outcome::ChangesWanted, Outcome::NeedsReview, Outcome::Ready]
+            .into_iter()
+            .find(|o| lower.starts_with(&o.label().to_lowercase()) || lower == o.name())
     }
 }
 
@@ -237,7 +236,7 @@ pub struct Form {
     pub entry: Option<usize>,
     pub mode: Mode,
     pub questions: usize,
-    /// Run in a fresh read-only examiner chat (optionally another vendor's model) instead of
+    /// Run in a fresh examiner chat (optionally another vendor's model) instead of
     /// this chat.
     pub fresh: bool,
     /// Model for a fresh examiner (`provider/id`); None uses this chat's model.
@@ -327,6 +326,8 @@ pub struct State {
     pub source: Option<SourceChat>,
     pub pending_changes: Option<PendingChanges>,
     pub nudge: Option<Nudge>,
+    /// The assistant entries that are defense turns (drawn as its cards, never a report).
+    pub turns: HashSet<usize>,
 }
 
 impl State {
@@ -347,26 +348,30 @@ impl State {
 // Parsing reports and whiteboard turns
 // ---------------------------------------------------------------------------------------------
 
-/// Extract an agent-emitted `**Whiteboard:** <reason>` (or `Whiteboard: <reason>`) line from a
-/// report, returning the trimmed one-line reason.
+/// The reason in a report's `**Whiteboard:** <reason>` line (the whiteboard_rule's shape), if
+/// it has one.
 pub fn report_flag(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let t = line.trim();
-        let stripped = t.strip_prefix("> ").unwrap_or(t).trim();
-        let plain = stripped.trim_start_matches("**");
-        let lower = plain.to_lowercase();
-        if let Some(rest) = lower.strip_prefix("whiteboard") {
-            let after = &plain["whiteboard".len()..];
-            let after = after.trim_start_matches("**");
-            if let Some(reason) = after.strip_prefix(':').or_else(|| after.strip_prefix(" —")).or_else(|| after.strip_prefix(" -")) {
-                let reason = reason.trim().trim_start_matches("**").trim_end_matches("**").trim();
-                if !reason.is_empty() && !rest.starts_with(" defense") {
-                    return Some(reason.to_string());
-                }
-            }
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("**Whiteboard:**"))
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_string)
+}
+
+/// The text under a report's `## <heading>`, up to the next `## `.
+fn section(report: &str, heading: &str) -> String {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in report.lines() {
+        if let Some(h) = line.strip_prefix("## ") {
+            inside = h.trim().eq_ignore_ascii_case(heading);
+            continue;
+        }
+        if inside {
+            out.push(line);
         }
     }
-    None
+    out.join("\n")
 }
 
 /// Extract top-level list items (`- `, `* `, `1. `, `1) `) from a markdown section body.
@@ -397,80 +402,28 @@ fn extract_bullets(body: &str) -> Vec<String> {
     out
 }
 
-/// Parse a `## Whiteboard N/M · Topic` (or `### Whiteboard N/M — Topic`, `## Whiteboard N of M: Topic`)
-/// heading line. Returns `(index, total, topic)`.
+/// Parse a `## Whiteboard N/M · Topic` heading line (skills/whiteboard's shape). Returns
+/// `(index, total, topic)`.
 fn parse_question_heading(line: &str) -> Option<(usize, usize, String)> {
-    let t = line.trim();
-    let rest = t.strip_prefix("## ").or_else(|| t.strip_prefix("### "))?.trim();
-    let lower = rest.to_lowercase();
-    if !lower.starts_with("whiteboard") {
-        return None;
-    }
-    let after = rest["whiteboard".len()..].trim();
-    // Don't confuse `## Whiteboard Defense: Ready` with a question heading.
-    if after.to_lowercase().starts_with("defense") {
-        return None;
-    }
-    let after = after.strip_prefix("Question").or_else(|| after.strip_prefix("question")).unwrap_or(after).trim();
-    let after = after.strip_prefix('#').unwrap_or(after).trim();
-    fn digits(s: &str) -> Option<(usize, &str)> {
-        let len = s.chars().take_while(char::is_ascii_digit).count();
-        if len == 0 {
-            return None;
-        }
-        let n = s[..len].parse::<usize>().ok()?;
-        Some((n, &s[len..]))
-    }
-    let (index, rem) = digits(after)?;
-    let rem = rem.trim_start();
-    let (total, rem) = if let Some(r) = rem.strip_prefix('/') {
-        digits(r.trim_start())?
-    } else if let Some(r) = rem.strip_prefix("of ").or_else(|| rem.strip_prefix("OF ")) {
-        digits(r.trim_start())?
-    } else {
-        (0, rem)
-    };
-    let topic = rem
-        .trim_start()
-        .trim_start_matches(['·', '—', '–', '-', ':', '|'])
-        .trim()
-        .to_string();
-    let topic = if topic.is_empty() { "Design".into() } else { topic };
-    Some((index, total, topic))
+    let rest = line.trim().strip_prefix("## Whiteboard ")?;
+    let (nums, topic) = rest.split_once('·').unwrap_or((rest, ""));
+    let (index, total) = nums.trim().split_once('/')?;
+    let (index, total) = (index.trim().parse().ok()?, total.trim().parse().ok()?);
+    let topic = topic.trim();
+    Some((index, total, if topic.is_empty() { "Design".into() } else { topic.to_string() }))
 }
 
 /// Parse a `## Whiteboard Defense: <Outcome>` heading line.
 fn parse_summary_heading(line: &str) -> Option<Outcome> {
-    let t = line.trim();
-    let rest = t.strip_prefix("## ").or_else(|| t.strip_prefix("### "))?.trim();
-    let lower = rest.to_lowercase();
-    let after = if lower.starts_with("whiteboard defense") {
-        &rest["whiteboard defense".len()..]
-    } else {
-        return None;
-    };
-    let after = after.trim().trim_start_matches([':', '—', '–', '-', '·']).trim();
-    Outcome::parse(after)
+    Outcome::parse(line.trim().strip_prefix("## Whiteboard Defense:")?)
 }
 
 /// Parse a `**Verdict:** <Word> — <note>` line.
 fn parse_verdict_line(line: &str) -> Option<Assessment> {
-    let t = line.trim();
-    let plain = t.trim_start_matches("**");
-    if !plain.to_lowercase().starts_with("verdict") {
-        return None;
-    }
-    let after = &plain["verdict".len()..];
-    let after = after.trim_start_matches("**").trim_start();
-    let after = after.strip_prefix(':')?.trim_start().trim_start_matches("**").trim_start();
+    let after = line.trim().strip_prefix("**Verdict:**")?.trim_start().trim_start_matches(['*', '`']);
     let verdict = Verdict::parse(after)?;
-    let word_len = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').map(char::len_utf8).sum::<usize>();
-    let note = after[word_len..]
-        .trim_start_matches("**")
-        .trim_start()
-        .trim_start_matches(['—', '–', '-', ':', '·'])
-        .trim()
-        .to_string();
+    let word_len = after.chars().take_while(char::is_ascii_alphabetic).count();
+    let note = after[word_len..].trim_start_matches(['*', '`']).trim_start().trim_start_matches(['—', '–', '-', ':', '.']).trim().to_string();
     Some(Assessment { verdict, note })
 }
 
@@ -568,18 +521,27 @@ pub fn verdict_mark(text: &str) -> Option<(&'static str, Face)> {
 // Prompts sent to the agent
 // ---------------------------------------------------------------------------------------------
 
+/// The skill a defense is started with (chat-whiteboard-skill).
+pub fn skill_name(ed: &Editor) -> String {
+    ed.var_str("chat-whiteboard-skill").filter(|s| !s.is_empty()).unwrap_or_else(|| "whiteboard".into())
+}
+
+/// How the agent is told the mode, at the start.
+fn mode_line(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Defense => "Mode: defense (direct colleague-at-a-whiteboard check; crisp verdict, then next question).",
+        Mode::Socratic => "Mode: socratic (guided tutor; on a partial answer or gap, give one focused hint or probe before revealing the full answer).",
+    }
+}
+
 /// Build the message that starts an in-chat Whiteboard Defense via `/skill:<skill>`.
 pub fn start_prompt(skill: &str, opts: &Options, report_opening: Option<&str>) -> String {
-    let mode = opts.mode.unwrap_or_default();
     let count = opts.questions.unwrap_or(4).clamp(1, 10);
     let scope = match report_opening.filter(|s| !s.is_empty()) {
         Some(open) => format!("Focus on the work in your report starting \"{open}\" and the decisions behind it."),
         None => "Focus on the work we have done so far in this session and the decisions behind it.".into(),
     };
-    let mode_line = match mode {
-        Mode::Defense => "Mode: defense (direct colleague-at-a-whiteboard check; crisp verdict, then next question).",
-        Mode::Socratic => "Mode: socratic (guided tutor; on a partial answer or gap, give one focused hint or probe before revealing the full answer).",
-    };
+    let mode_line = mode_line(opts.mode.unwrap_or_default());
     let mut out = format!(
         "/skill:{skill} Start a Whiteboard Defense with {count} questions.\n\n{mode_line}\n{scope}\nFirst inspect the actual diff on disk (`git diff HEAD` or recent commits) so your questions are grounded in the real code, not just memory.\n\nAsk question 1 now."
     );
@@ -590,14 +552,11 @@ pub fn start_prompt(skill: &str, opts: &Options, report_opening: Option<&str>) -
     out
 }
 
-/// Build the message that starts a fresh read-only examiner Whiteboard Defense in a separate chat.
+/// Build the message that starts a fresh examiner's Whiteboard Defense in a separate chat. It is
+/// told not to edit; it works in the author's checkout with its usual tools, so nothing stops it.
 pub fn fresh_prompt(skill: &str, opts: &Options, report: Option<&str>) -> String {
-    let mode = opts.mode.unwrap_or_default();
     let count = opts.questions.unwrap_or(4).clamp(1, 10);
-    let mode_line = match mode {
-        Mode::Defense => "Mode: defense (direct colleague-at-a-whiteboard check; crisp verdict, then next question).",
-        Mode::Socratic => "Mode: socratic (guided tutor; on a partial answer or gap, give one focused hint or probe before revealing the full answer).",
-    };
+    let mode_line = mode_line(opts.mode.unwrap_or_default());
     let mut out = format!(
         "/skill:{skill} You are a **fresh examiner** running a read-only Whiteboard Defense with {count} questions.\n\n{mode_line}\nAnother agent wrote the changes in this checkout. Do not modify any files. First inspect `git diff HEAD` (and `git status --short` or recent commits if changes are already committed) and read the relevant code yourself so you catch blind spots the author missed.\n"
     );
@@ -703,38 +662,28 @@ fn extract_tool_paths(args: &Value) -> Vec<String> {
     out
 }
 
-/// Match sensitive domains against touched file paths and report text.
-/// If `custom_patterns` is non-empty, those strings are also checked as domain tags.
+/// The words of `s`, lowercased: split at anything not a letter or digit.
+fn words(s: &str) -> impl Iterator<Item = String> + '_ {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase)
+}
+
+/// The sensitive domains the edited `paths` touch: a built-in domain's word (or its plural) is
+/// a word of a path; one of `custom_patterns` is in a path, or a word of the report.
 fn detect_sensitive(paths: &[String], report: &str, custom_patterns: &[String]) -> Vec<String> {
-    let mut haystack = String::new();
-    for p in paths {
-        haystack.push_str(&p.to_lowercase());
-        haystack.push('\n');
-    }
-    let report_lower = report.to_lowercase();
-    let mut found = Vec::new();
-    for (label, needles) in BUILTIN_SENSITIVE {
-        // File path match is strong; report text match requires a word-ish boundary (checked via
-        // substring on path or distinct token in report).
-        let in_path = needles.iter().any(|n| haystack.contains(n));
-        let in_report = !in_path
-            && needles.iter().any(|n| {
-                if n.starts_with('.') || n.starts_with('/') {
-                    report_lower.contains(n)
-                } else {
-                    report_lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.starts_with(n))
-                }
-            });
-        if in_path || in_report {
-            found.push((*label).to_string());
-        }
-    }
+    let path_words: HashSet<String> = paths.iter().flat_map(|p| words(p)).collect();
+    let mut found: Vec<String> = BUILTIN_SENSITIVE
+        .iter()
+        .filter(|(_, needles)| needles.iter().any(|n| path_words.contains(*n) || path_words.contains(&format!("{n}s")) || path_words.contains(&format!("{n}es"))))
+        .map(|(label, _)| (*label).to_string())
+        .collect();
+    let paths_lower: Vec<String> = paths.iter().map(|p| p.to_lowercase()).collect();
+    let report_words: HashSet<String> = words(report).collect();
     for pat in custom_patterns {
         let p = pat.trim().to_lowercase();
-        if p.is_empty() {
+        if p.is_empty() || found.iter().any(|f| f.eq_ignore_ascii_case(&p)) {
             continue;
         }
-        if (haystack.contains(&p) || report_lower.contains(&p)) && !found.iter().any(|f| f.eq_ignore_ascii_case(&p)) {
+        if paths_lower.iter().any(|path| path.contains(&p)) || report_words.contains(&p) {
             found.push(pat.trim().to_string());
         }
     }
@@ -775,91 +724,59 @@ fn is_finished_reply(entries: &[Entry], ei: usize, running: bool) -> bool {
     !running
 }
 
-fn count_section_items(report: &str, heading: &str) -> usize {
-    let mut in_section = false;
-    let mut count = 0;
-    for line in report.lines() {
-        if let Some(h) = line.strip_prefix("## ") {
-            in_section = h.trim().eq_ignore_ascii_case(heading);
-            continue;
-        }
-        if !in_section || line.starts_with(' ') || line.starts_with('\t') {
-            continue;
-        }
-        let t = line.trim();
-        let digits = t.chars().take_while(char::is_ascii_digit).count();
-        let numbered = digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") "));
-        if numbered || t.starts_with("- ") || t.starts_with("* ") {
-            count += 1;
-        }
-    }
-    count
-}
-
+/// Where a defense starts: a `started` mark serpis wrote, or `/skill:<skill>` typed by hand.
 #[derive(Debug, Clone)]
 struct StartMark {
     at: usize,
     entry: Option<usize>,
     mode: Mode,
     questions: usize,
+    typed: bool,
 }
 
-/// Analyze a chat's transcript + custom session entries to derive:
-/// - whether PoC mode is on
-/// - any active in-progress defense (auto-closed if abandoned for new tasks/reports)
-/// - all completed defenses (in-chat or fresh examiners)
-/// - any pending `## Changes wanted` ready for one-click handoff
-/// - whether a non-blocking checkpoint nudge should be shown on the latest report
-#[allow(clippy::too_many_arguments)]
-pub fn analyze(
-    entries: &[Entry],
-    custom: &[(String, Value)],
-    reports: &[(usize, String)],
-    running: bool,
-    enabled: bool,
-    nudge_mode: &str,
-    threshold: usize,
-    sensitive_extra: &[String],
-) -> State {
-    let mut poc = false;
-    let mut dismissed: HashSet<usize> = HashSet::new();
-    let mut resolved_changes: HashSet<usize> = HashSet::new();
-    let mut starts: Vec<StartMark> = Vec::new();
-    let mut ended_at: Option<usize> = None;
-    let mut fresh_runs: Vec<FreshRun> = Vec::new();
-    let mut source: Option<SourceChat> = None;
+/// What a chat's `serpis-whiteboard` session entries say.
+#[derive(Debug, Clone, Default)]
+struct Marks {
+    poc: bool,
+    dismissed: HashSet<usize>,
+    resolved_changes: HashSet<usize>,
+    starts: Vec<StartMark>,
+    /// Where defenses were closed by hand (×), in order.
+    ends: Vec<usize>,
+    fresh_runs: Vec<FreshRun>,
+    source: Option<SourceChat>,
+}
 
+fn marks(custom: &[(String, Value)]) -> Marks {
+    let mut m = Marks::default();
     for (k, v) in custom {
         if k != ENTRY {
             continue;
         }
         match v["kind"].as_str().unwrap_or("") {
-            "poc" => poc = v["on"].as_bool().unwrap_or(false),
+            "poc" => m.poc = v["on"].as_bool().unwrap_or(false),
             "dismiss" => {
                 if let Some(e) = v["entry"].as_u64() {
-                    dismissed.insert(e as usize);
+                    m.dismissed.insert(e as usize);
                 }
             }
             "dismiss_changes" | "applied_changes" => {
                 if let Some(e) = v["summary_entry"].as_u64() {
-                    resolved_changes.insert(e as usize);
+                    m.resolved_changes.insert(e as usize);
                 }
             }
-            "started" => {
-                let at = v["at"].as_u64().unwrap_or(0) as usize;
-                let entry = v["entry"].as_u64().map(|e| e as usize);
-                let mode = v["mode"].as_str().and_then(Mode::parse).unwrap_or_default();
-                let questions = v["questions"].as_u64().unwrap_or(4) as usize;
-                starts.push(StartMark { at, entry, mode, questions });
-            }
-            "ended" => {
-                let at = v["at"].as_u64().unwrap_or(0) as usize;
-                ended_at = Some(ended_at.map_or(at, |prev| prev.max(at)));
-            }
+            "started" => m.starts.push(StartMark {
+                at: v["at"].as_u64().unwrap_or(0) as usize,
+                entry: v["entry"].as_u64().map(|e| e as usize),
+                mode: v["mode"].as_str().and_then(Mode::parse).unwrap_or_default(),
+                questions: v["questions"].as_u64().unwrap_or(4) as usize,
+                typed: false,
+            }),
+            "ended" => m.ends.push(v["at"].as_u64().unwrap_or(0) as usize),
             "fresh" => {
                 let examiner = v["examiner"].as_str().unwrap_or("").to_string();
                 if !examiner.is_empty() {
-                    fresh_runs.push(FreshRun {
+                    m.fresh_runs.push(FreshRun {
                         report_entry: v["entry"].as_u64().map(|e| e as usize),
                         examiner,
                         model: v["model"].as_str().map(str::to_string),
@@ -872,137 +789,183 @@ pub fn analyze(
             "fresh_done" => {
                 let examiner = v["examiner"].as_str().unwrap_or("");
                 let outcome = v["outcome"].as_str().and_then(Outcome::parse);
-                if let Some(run) = fresh_runs.iter_mut().rev().find(|r| r.examiner == examiner) {
+                if let Some(run) = m.fresh_runs.iter_mut().rev().find(|r| r.examiner == examiner) {
                     run.outcome = outcome;
                 }
             }
             "source" => {
                 let chat = v["chat"].as_str().unwrap_or("").to_string();
                 if !chat.is_empty() {
-                    source = Some(SourceChat { chat, entry: v["entry"].as_u64().map(|e| e as usize) });
+                    m.source = Some(SourceChat { chat, entry: v["entry"].as_u64().map(|e| e as usize) });
                 }
             }
             _ => {}
         }
     }
+    m.ends.sort_unstable();
+    m
+}
 
-    let mut completed: Vec<Completed> = Vec::new();
-    let mut active: Option<Active> = None;
-    let mut non_wb_turns: usize = 0;
+/// A chat's defenses as its transcript and marks give them, before its reports are known (they
+/// need [`Scan::turns`]).
+#[derive(Debug, Clone, Default)]
+pub struct Scan {
+    marks: Marks,
+    active: Option<Active>,
+    completed: Vec<Completed>,
+    /// When each completed defense started (as `completed`).
+    completed_at: Vec<usize>,
+    last_end: usize,
+    /// Finished replies since the active defense's last turn that weren't turns.
+    asides: usize,
+    /// The assistant entries that are defense turns: only messages written while a defense is
+    /// on count, so an ordinary reply that happens to start `**Verdict:**` stays a reply.
+    pub turns: HashSet<usize>,
+}
 
-    let mut start_iter = starts.iter().peekable();
-    let mut last_defense_end_entry: usize = 0;
+impl Scan {
+    /// A defense starts (a typed `/skill:` and the mark serpis wrote for the same start are one
+    /// defense: the mark knows its mode).
+    fn open(&mut self, s: &StartMark) {
+        if let Some(a) = self.active.as_mut()
+            && a.current.is_none()
+            && a.verdicts.is_empty()
+        {
+            if !s.typed {
+                a.entry = s.entry;
+                a.mode = s.mode;
+                a.total = s.questions;
+            }
+            return;
+        }
+        self.active = Some(Active { entry: s.entry, started_at: s.at, mode: s.mode, total: s.questions, current: None, verdicts: Vec::new(), last_assessment: None });
+        self.asides = 0;
+    }
 
-    for (ei, e) in entries.iter().enumerate() {
-        while let Some(s) = start_iter.peek() {
-            if s.at <= ei {
-                if ended_at.is_none_or(|end| s.at >= end) {
-                    active = Some(Active {
-                        entry: s.entry,
-                        started_at: s.at,
-                        mode: s.mode,
-                        total: s.questions,
-                        current: None,
-                        verdicts: Vec::new(),
-                        last_assessment: None,
-                    });
-                    non_wb_turns = 0;
+    /// Closed by hand at `at`: the defense started before it ends.
+    fn close(&mut self, at: usize) {
+        if self.active.as_ref().is_some_and(|a| a.started_at < at) {
+            self.active = None;
+            self.last_end = self.last_end.max(at);
+        }
+    }
+
+    /// Apply the starts and ends at or before `upto`, in order (an end first at the same place).
+    fn advance(&mut self, starts: &[StartMark], si: &mut usize, ni: &mut usize, upto: usize) {
+        loop {
+            let end = self.marks.ends.get(*ni).copied().filter(|at| *at <= upto);
+            let start = starts.get(*si).filter(|s| s.at <= upto);
+            match (end, start) {
+                (Some(end), Some(s)) if end > s.at => {
+                    self.open(s);
+                    *si += 1;
                 }
-                start_iter.next();
-            } else {
-                break;
+                (Some(end), _) => {
+                    self.close(end);
+                    *ni += 1;
+                }
+                (None, Some(s)) => {
+                    self.open(s);
+                    *si += 1;
+                }
+                (None, None) => break,
             }
         }
-        if let Some(end) = ended_at
-            && ei >= end
-            && active.as_ref().is_some_and(|a| a.started_at < end)
-        {
-            last_defense_end_entry = last_defense_end_entry.max(end);
-            active = None;
-            non_wb_turns = 0;
-        }
+    }
+}
 
+/// Walk a chat's transcript and its `serpis-whiteboard` entries: which messages are defense
+/// turns, the defense going on, and the ones that finished. A defense starts where serpis
+/// started one or `/skill:<skill>` was typed, and ends at its summary, when closed by hand, or
+/// when abandoned (a new task report, or two finished replies that aren't turns).
+pub fn scan(entries: &[Entry], custom: &[(String, Value)], running: bool, skill: &str) -> Scan {
+    let mut s = Scan { marks: marks(custom), ..Default::default() };
+    let mut starts = std::mem::take(&mut s.marks.starts);
+    let typed = format!("/skill:{skill}");
+    for (i, e) in entries.iter().enumerate() {
+        if let Entry::User { text, .. } = e
+            && let Some(rest) = text.trim_start().strip_prefix(&typed)
+            && rest.chars().next().is_none_or(char::is_whitespace)
+        {
+            starts.push(StartMark { at: i, entry: None, mode: Mode::Defense, questions: 4, typed: true });
+        }
+    }
+    // At the same place, what was typed first: the mark then fills in its mode.
+    starts.sort_by_key(|m| (m.at, !m.typed));
+    let (mut si, mut ni) = (0, 0);
+    for (ei, e) in entries.iter().enumerate() {
+        s.advance(&starts, &mut si, &mut ni, ei);
+        if s.active.is_none() {
+            continue;
+        }
         let Some(text) = assistant_text(e) else { continue };
         let Some(turn) = parse_turn(&text) else {
-            // Abandonment detection: if an active defense is open and the agent produces a new
-            // shaped task report or two consecutive finished non-whiteboard replies, close it
-            // automatically so the composer bar never gets stuck.
-            if active.is_some() && is_finished_reply(entries, ei, running) {
+            // Abandoned: a new task report, or a second aside in a row, closes it, so the
+            // composer's bar never gets stuck.
+            if is_finished_reply(entries, ei, running) {
                 if crate::buffers::chat::shaped_report(&text).is_some() {
-                    active = None;
-                    non_wb_turns = 0;
+                    s.active = None;
                 } else {
-                    non_wb_turns += 1;
-                    if non_wb_turns >= 2 {
-                        last_defense_end_entry = last_defense_end_entry.max(ei);
-                        active = None;
-                        non_wb_turns = 0;
+                    s.asides += 1;
+                    if s.asides >= 2 {
+                        s.last_end = s.last_end.max(ei);
+                        s.active = None;
                     }
                 }
             }
             continue;
         };
-
-        non_wb_turns = 0;
-        if active.is_none() {
-            let report_entry = reports.iter().rev().find(|(re, _)| *re < ei).map(|(re, _)| *re);
-            let total = turn.question.as_ref().map(|q| q.total).filter(|t| *t > 0).unwrap_or(4);
-            active = Some(Active {
-                entry: report_entry,
-                started_at: ei,
-                mode: Mode::Defense,
-                total,
-                current: None,
-                verdicts: Vec::new(),
-                last_assessment: None,
-            });
+        s.turns.insert(ei);
+        s.asides = 0;
+        let Some(a) = s.active.as_mut() else { continue };
+        if let Some(assess) = &turn.assessment {
+            let topic = a.current.as_ref().map(|q| q.topic.clone()).unwrap_or_else(|| format!("Q{}", a.verdicts.len() + 1));
+            a.verdicts.push((topic, assess.verdict));
+            a.last_assessment = Some(assess.clone());
         }
-
-        if let Some(a) = active.as_mut() {
-            if let Some(assess) = &turn.assessment {
-                let topic = a.current.as_ref().map(|q| q.topic.clone()).unwrap_or_else(|| format!("Q{}", a.verdicts.len() + 1));
-                a.verdicts.push((topic, assess.verdict));
-                a.last_assessment = Some(assess.clone());
+        if let Some(q) = &turn.question {
+            if q.total > 0 {
+                a.total = q.total;
             }
-            if let Some(q) = &turn.question {
-                if q.total > 0 {
-                    a.total = q.total;
-                }
-                a.current = Some(q.clone());
-            }
-            if let Some(sum) = &turn.summary {
-                let done = Completed {
-                    report_entry: a.entry,
-                    summary_entry: ei,
-                    outcome: sum.outcome,
-                    verdicts: a.verdicts.clone(),
-                    changes_wanted: sum.changes_wanted(),
-                };
-                completed.push(done);
-                last_defense_end_entry = last_defense_end_entry.max(ei);
-                active = None;
-            }
+            a.current = Some(q.clone());
+        }
+        if let Some(sum) = &turn.summary {
+            s.completed.push(Completed { report_entry: a.entry, summary_entry: ei, outcome: sum.outcome, verdicts: a.verdicts.clone(), changes_wanted: sum.changes_wanted() });
+            s.completed_at.push(a.started_at);
+            s.last_end = s.last_end.max(ei);
+            s.active = None;
         }
     }
+    // Marks past the transcript's end: the prompt that starts it isn't back yet.
+    s.advance(&starts, &mut si, &mut ni, usize::MAX);
+    s
+}
 
-    for s in start_iter {
-        if ended_at.is_none_or(|end| s.at >= end) {
-            active = Some(Active {
-                entry: s.entry,
-                started_at: s.at,
-                mode: s.mode,
-                total: s.questions,
-                current: None,
-                verdicts: Vec::new(),
-                last_assessment: None,
-            });
-        }
+/// A chat's Whiteboard Defense state from its [`scan`] and its reports (entry, text):
+/// - whether PoC mode is on
+/// - any active in-progress defense, and all completed ones (in-chat or fresh examiners)
+/// - any pending `## Changes wanted` ready for one-click handoff
+/// - whether a non-blocking checkpoint nudge should be shown on the latest report
+#[allow(clippy::too_many_arguments)]
+pub fn analyze(
+    scan: Scan,
+    entries: &[Entry],
+    reports: &[(usize, String)],
+    running: bool,
+    enabled: bool,
+    nudge_mode: &str,
+    threshold: usize,
+    sensitive_extra: &[String],
+) -> State {
+    let Scan { marks, mut active, mut completed, completed_at, last_end: last_defense_end_entry, turns, .. } = scan;
+    let Marks { poc, dismissed, resolved_changes, fresh_runs, source, .. } = marks;
+    // A defense started with no report named (typed by hand) is on the report before it.
+    let before = |at: usize| reports.iter().rev().find(|(re, _)| *re < at).map(|(re, _)| *re);
+    if let Some(a) = active.as_mut() {
+        a.entry = a.entry.or_else(|| before(a.started_at));
     }
-    if let Some(end) = ended_at
-        && active.as_ref().is_some_and(|a| a.started_at < end)
-    {
-        last_defense_end_entry = last_defense_end_entry.max(end);
-        active = None;
+    for (c, at) in completed.iter_mut().zip(completed_at) {
+        c.report_entry = c.report_entry.or_else(|| before(at));
     }
 
     // Pending `## Changes wanted` handoff from the latest completed defense (only when idle,
@@ -1064,8 +1027,8 @@ pub fn analyze(
                 return None;
             }
             let threshold = threshold.max(1);
-            let changed = count_section_items(text, "Changed");
-            let needs_you = count_section_items(text, "Needs you");
+            let changed = extract_bullets(&section(text, "Changed")).len();
+            let needs_you = extract_bullets(&section(text, "Needs you")).len();
             let file_threshold = threshold.min(3).max(2);
             let sensitive_hit = edits >= 1 && !sensitive.is_empty();
             let complex = sensitive_hit || edits >= threshold || files >= file_threshold || (tools >= threshold * 3 && changed >= 2) || (edits >= 2 && needs_you >= 1);
@@ -1105,14 +1068,14 @@ pub fn analyze(
         None
     };
 
-    State { poc, active, completed, fresh_runs, source, pending_changes, nudge }
+    State { poc, active, completed, fresh_runs, source, pending_changes, nudge, turns }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Fresh read-only examiner launch & handoff between chats
+// Fresh examiner launch & handoff between chats
 // ---------------------------------------------------------------------------------------------
 
-/// Start a fresh read-only Whiteboard Defense in a dedicated `*whiteboard*` chat (in the same
+/// Start a fresh examiner's Whiteboard Defense in a dedicated `*whiteboard*` chat (in the same
 /// checkout, optionally on another vendor's model to avoid author echo-chamber bias).
 pub fn start_fresh(ed: &mut Editor, source_buf: BufferId, mut opts: Options) -> anyhow::Result<()> {
     if !ed.var_bool("chat-whiteboard") {
@@ -1138,7 +1101,7 @@ pub fn start_fresh(ed: &mut Editor, source_buf: BufferId, mut opts: Options) -> 
         .clone()
         .or_else(|| ed.var_str("chat-whiteboard-fresh-model").filter(|m| !m.is_empty()))
         .or(source_model);
-    let skill = ed.var_str("chat-whiteboard-skill").filter(|s| !s.is_empty()).unwrap_or_else(|| "whiteboard".into());
+    let skill = skill_name(ed);
     let prompt = fresh_prompt(&skill, &opts, report_text.as_deref());
     let opening = report_text.as_deref().map(crate::chat_review::opening_of).unwrap_or_else(|| "session".into());
 
@@ -1314,7 +1277,7 @@ pub fn install(ed: &mut Editor) {
     ed.defvar(
         "chat-whiteboard-sensitive",
         json!([]),
-        "Extra path or topic patterns (beyond built-in auth, crypto, migrations/data, concurrency, payments, exec/sandbox) that trigger a Whiteboard Defense nudge in \"auto\" mode when edited.",
+        "Extra sensitive patterns (beyond the built-in auth, crypto, migrations/data, concurrency, payments and exec/sandbox words): one found anywhere in an edited file's path, or as a word of the report, triggers a Whiteboard Defense nudge in \"auto\" mode.",
     );
     ed.defvar(
         "chat-whiteboard-fresh-model",
@@ -1396,7 +1359,7 @@ pub fn install(ed: &mut Editor) {
             }
         })
     });
-    ed.define_command("chat-whiteboard-form-examiner", "Toggle whether the Whiteboard Defense being set up runs in this chat or in a fresh read-only examiner chat (param: \"fresh\" or \"in-chat\").", o, |ed, a| {
+    ed.define_command("chat-whiteboard-form-examiner", "Toggle whether the Whiteboard Defense being set up runs in this chat or in a fresh examiner chat, told not to edit the checkout it shares (param: \"fresh\" or \"in-chat\").", o, |ed, a| {
         let set = a.str(0).map(|s| s.eq_ignore_ascii_case("fresh"));
         with_chat(ed, |c, ed| {
             let local = c.node.local();
@@ -1534,6 +1497,10 @@ mod tests {
         }
     }
 
+    fn state(entries: &[Entry], custom: &[(String, Value)], reports: &[(usize, String)], nudge: &str, sensitive: &[String]) -> State {
+        analyze(scan(entries, custom, false, "whiteboard"), entries, reports, false, true, nudge, 4, sensitive)
+    }
+
     fn tool(name: &str, args: Value) -> Entry {
         Entry::Tool {
             id: "t".into(),
@@ -1594,11 +1561,11 @@ mod tests {
 
         // 1. Single benign edit: no nudge.
         let entries = vec![tool("edit", json!({"path": "src/format.rs"})), assistant(report_plain)];
-        assert_eq!(analyze(&entries, &[], &[(1, report_plain.into())], false, true, "auto", 4, &[]).nudge, None);
+        assert_eq!(state(&entries, &[], &[(1, report_plain.into())], "auto", &[]).nudge, None);
 
         // 2. Single edit touching a sensitive path (auth): nudges and names the domain.
         let entries_auth = vec![tool("edit", json!({"path": "src/auth/jwt.rs"})), assistant(report_plain)];
-        let st_auth = analyze(&entries_auth, &[], &[(1, report_plain.into())], false, true, "auto", 4, &[]);
+        let st_auth = state(&entries_auth, &[], &[(1, report_plain.into())], "auto", &[]);
         let n = st_auth.nudge.expect("sensitive nudge");
         assert!(!n.agent_suggested);
         assert!(n.sensitive.contains(&"auth".to_string()), "{:?}", n.sensitive);
@@ -1606,7 +1573,7 @@ mod tests {
 
         // 3. Custom sensitive pattern via setting.
         let entries_custom = vec![tool("edit", json!({"path": "src/consensus/raft.rs"})), assistant(report_plain)];
-        let st_custom = analyze(&entries_custom, &[], &[(1, report_plain.into())], false, true, "auto", 4, &["raft".into()]);
+        let st_custom = state(&entries_custom, &[], &[(1, report_plain.into())], "auto", &["raft".into()]);
         assert!(st_custom.nudge.as_ref().is_some_and(|n| n.sensitive.contains(&"raft".to_string())));
 
         // 4. Multi-file breadth (3 distinct benign files edited) triggers even below 4 edits.
@@ -1616,14 +1583,14 @@ mod tests {
             tool("write", json!({"file_path": "src/c.rs"})),
             assistant(report_plain),
         ];
-        let st_files = analyze(&entries_files, &[], &[(3, report_plain.into())], false, true, "auto", 4, &[]);
+        let st_files = state(&entries_files, &[], &[(3, report_plain.into())], "auto", &[]);
         assert!(st_files.nudge.as_ref().is_some_and(|n| n.files == 3 && n.edits == 3));
 
         // 5. Agent-flagged report works in "agent" mode too; PoC silences everything.
         let entries_flag = vec![tool("edit", json!({"path": "src/a.rs"})), assistant(report_flagged)];
-        assert!(analyze(&entries_flag, &[], &[(1, report_flagged.into())], false, true, "agent", 4, &[]).nudge.is_some());
+        assert!(state(&entries_flag, &[], &[(1, report_flagged.into())], "agent", &[]).nudge.is_some());
         let poc = vec![(ENTRY.into(), json!({"kind": "poc", "on": true}))];
-        assert_eq!(analyze(&entries_flag, &poc, &[(1, report_flagged.into())], false, true, "auto", 4, &[]).nudge, None);
+        assert_eq!(state(&entries_flag, &poc, &[(1, report_flagged.into())], "auto", &[]).nudge, None);
     }
 
     #[test]
@@ -1635,7 +1602,7 @@ mod tests {
         let custom = vec![(ENTRY.into(), json!({"kind": "started", "at": 1, "entry": 0, "mode": "defense", "questions": 3}))];
         // A new shaped task report immediately closes the abandoned defense.
         let entries = vec![assistant(report1), assistant(q1), user("Actually refactor the sidebar first."), assistant(report2)];
-        let st = analyze(&entries, &custom, &[(0, report1.into()), (3, report2.into())], false, true, "auto", 4, &[]);
+        let st = state(&entries, &custom, &[(0, report1.into()), (3, report2.into())], "auto", &[]);
         assert_eq!(st.active, None, "new task report must auto-close abandoned defense");
 
         // Two consecutive non-whiteboard replies also auto-close.
@@ -1647,12 +1614,12 @@ mod tests {
             user("And bar?"),
             assistant("`bar` formats the footer."),
         ];
-        let st_two = analyze(&entries_two, &custom, &[(0, report1.into())], false, true, "auto", 4, &[]);
+        let st_two = state(&entries_two, &custom, &[(0, report1.into())], "auto", &[]);
         assert_eq!(st_two.active, None, "two normal replies must auto-close abandoned defense");
 
         // One normal clarification turn keeps the defense alive (e.g. a Socratic side question).
         let entries_one = vec![assistant(report1), assistant(q1), user("Wait, what does foo do?"), assistant("`foo` parses the header.")];
-        let st_one = analyze(&entries_one, &custom, &[(0, report1.into())], false, true, "auto", 4, &[]);
+        let st_one = state(&entries_one, &custom, &[(0, report1.into())], "auto", &[]);
         assert!(st_one.active.is_some(), "a single aside shouldn't drop the defense prematurely");
     }
 
@@ -1663,7 +1630,7 @@ mod tests {
         let end = "**Verdict:** Misaligned — returns 409 instead of 200.\n\n## Whiteboard Defense: Changes wanted\n\nOne mismatch.\n\n## Changes wanted\n- Return 200 on duplicate deliveries.\n";
         let custom = vec![(ENTRY.into(), json!({"kind": "started", "at": 1, "entry": 0, "mode": "defense", "questions": 1}))];
         let entries = vec![assistant(report), assistant(q1), user("Should return 200"), assistant(end)];
-        let st = analyze(&entries, &custom, &[(0, report.into())], false, true, "auto", 4, &[]);
+        let st = state(&entries, &custom, &[(0, report.into())], "auto", &[]);
         assert_eq!(st.active, None);
         let pending = st.pending_changes.expect("pending changes");
         assert_eq!(pending.summary_entry, 3);
@@ -1673,6 +1640,53 @@ mod tests {
             custom[0].clone(),
             (ENTRY.into(), json!({"kind": "applied_changes", "summary_entry": 3})),
         ];
-        assert_eq!(analyze(&entries, &applied, &[(0, report.into())], false, true, "auto", 4, &[]).pending_changes, None);
+        assert_eq!(state(&entries, &applied, &[(0, report.into())], "auto", &[]).pending_changes, None);
+    }
+
+    #[test]
+    fn only_messages_during_a_defense_are_turns() {
+        let review = "**Verdict:** Good approach overall, two nits.\n\n## Whiteboard 1/2 · Notes\n\nNothing else.";
+        // No defense started: an ordinary reply, whatever it looks like.
+        let st = state(&[user("review this"), assistant(review)], &[], &[], "auto", &[]);
+        assert!(st.turns.is_empty() && st.active.is_none(), "{st:?}");
+        // `/skill:whiteboard` typed by hand starts one.
+        let q1 = "## Whiteboard 1/2 · Tradeoff\n\nWhy a mutex here?";
+        let st = state(&[user("/skill:whiteboard go"), assistant(q1)], &[], &[], "auto", &[]);
+        assert_eq!(st.turns, HashSet::from([1]));
+        assert_eq!(st.active.as_ref().and_then(|a| a.current.as_ref()).map(|q| q.index), Some(1));
+        // Another skill's name that starts the same doesn't.
+        assert!(state(&[user("/skill:whiteboarding go"), assistant(q1)], &[], &[], "auto", &[]).turns.is_empty());
+        // Only the skill's exact words: "Good" isn't a verdict.
+        assert_eq!(parse_turn("**Verdict:** Good approach overall."), None);
+        assert_eq!(Verdict::parse("**Solid** — yes"), Some(Verdict::Solid));
+    }
+
+    #[test]
+    fn each_close_by_hand_ends_its_own_defense() {
+        let q = "## Whiteboard 1/2 · Tradeoff\n\nWhy?";
+        let started = |at: usize| (ENTRY.to_string(), json!({"kind": "started", "at": at, "mode": "socratic", "questions": 2}));
+        let ended = |at: usize| (ENTRY.to_string(), json!({"kind": "ended", "at": at}));
+        let entries = vec![user("/skill:whiteboard a"), assistant(q), user("/skill:whiteboard b"), assistant(q), user("later"), assistant("Plain answer.")];
+        // Started at 0, closed at 2; started at 2, closed at 4: nothing is on after 4.
+        let custom = vec![started(0), ended(2), started(2), ended(4)];
+        let st = state(&entries, &custom, &[], "auto", &[]);
+        assert_eq!(st.active, None);
+        assert_eq!(st.turns, HashSet::from([1, 3]));
+        // The second start alone stays on, with the mark's mode (it and the typed prompt are one).
+        let st = state(&entries[..4], &custom[..3], &[], "auto", &[]);
+        assert_eq!(st.active.as_ref().map(|a| (a.started_at, a.mode, a.total)), Some((2, Mode::Socratic, 2)));
+    }
+
+    #[test]
+    fn sensitive_domains_are_whole_words_of_edited_paths() {
+        let paths = |ps: &[&str]| ps.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let report = "Done: the author's session tokens and shell are certainly fine; a lock and a race.";
+        assert!(detect_sensitive(&paths(&["Cargo.lock", "src/blocks.rs", "src/author.rs", "src/sessions.rs", "src/trace.rs"]), report, &[]).is_empty());
+        assert_eq!(detect_sensitive(&paths(&["src/auth/jwt.rs", "db/migrations/0001_init.sql"]), "", &[]), vec!["auth", "migrations/data"]);
+        assert_eq!(detect_sensitive(&paths(&["src/sync/mutexes.rs"]), "", &[]), vec!["concurrency"]);
+        // Custom patterns: anywhere in a path, or a word of the report.
+        assert_eq!(detect_sensitive(&paths(&["src/consensus/raft_log.rs"]), "", &["raft".into()]), vec!["raft"]);
+        assert_eq!(detect_sensitive(&[], "Reworked the raft leader election.", &["raft".into()]), vec!["raft"]);
+        assert!(detect_sensitive(&[], "Reworked the aircraft code.", &["raft".into()]).is_empty());
     }
 }

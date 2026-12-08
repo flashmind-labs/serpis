@@ -10,7 +10,7 @@
 //! Both form one composite [`TextSurface`] (transcript lines first, then prompt lines), so
 //! motions, vim, search and yank move seamlessly between them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -133,8 +133,12 @@ pub struct ChatBuffer {
     /// A Whiteboard Defense being set up in the composer (its text is the optional focus), and
     /// what was typed there before.
     whiteboard_form: Option<(crate::chat_whiteboard::Form, String)>,
-    /// Number of completed Whiteboard Defenses already announced via `chat-whiteboard-finished`.
-    whiteboard_done_notified: usize,
+    /// The Whiteboard Defense state as of the last rebuild (what the composer draws).
+    wb: crate::chat_whiteboard::State,
+    /// Where runs seen in this window start, moved past each defense that fired
+    /// `chat-whiteboard-finished`: one finishing there or later fires it once. None: no run seen
+    /// yet here (a resumed chat's old defenses don't fire again).
+    whiteboard_hook_from: Option<usize>,
     /// The report just copied from its header, and when (its icon shows a tick a moment).
     report_copied: Option<(usize, f64)>,
     /// Each report's header line: (line, entry), for its Challenge button.
@@ -243,7 +247,8 @@ impl ChatBuffer {
             review_open: false,
             challenge_form: None,
             whiteboard_form: None,
-            whiteboard_done_notified: 0,
+            wb: Default::default(),
+            whiteboard_hook_from: None,
             report_copied: None,
             report_heads: Vec::new(),
             comment_lines: Vec::new(),
@@ -277,6 +282,7 @@ impl ChatBuffer {
         self.node = NodeChat::new(machine.to_string(), chat.to_string(), serpis_proto::ChatState { cwd, ..Default::default() }, ed.main_sender());
         self.entries.clear();
         self.views.clear();
+        self.whiteboard_hook_from = None;
         self.dirty = true;
         if let Some(id) = ed.this_buffer() {
             self.publish(ed, id);
@@ -326,7 +332,10 @@ impl ChatBuffer {
                 let (was, had_session) = (r.state.running, r.state.session.is_some());
                 r.state = state;
                 match (was, r.state.running) {
-                    (false, true) => self.started = Some(Instant::now()),
+                    (false, true) => {
+                        self.started = Some(Instant::now());
+                        self.whiteboard_hook_from.get_or_insert(self.entries.len());
+                    }
                     (true, false) => self.started = None,
                     _ => {}
                 }
@@ -353,6 +362,7 @@ impl ChatBuffer {
             }
             Event::Message { .. } | Event::ToolCall { .. } | Event::TerminalOutput { .. } | Event::TerminalExited { .. } | Event::PairRequested { .. } => {}
         }
+        self.whiteboard_finished(ed);
         if let Some(id) = ed.this_buffer() {
             self.publish(ed, id);
         }
@@ -564,6 +574,8 @@ impl ChatBuffer {
     /// a compaction running), the reason is shown and the text and images come back to the
     /// composer, to edit or send later.
     pub fn submit(&mut self, ed: &mut Editor, text: String, follow_up: bool) {
+        // A run starts from here (a short one may start and end between two states).
+        self.whiteboard_hook_from.get_or_insert(self.entries.len());
         let attachments = std::mem::take(&mut self.attachments);
         let images: Vec<serpis_proto::Image> = attachments.iter().map(|a| serpis_proto::Image { mime: a.encoded.mime.clone(), data: a.encoded.data.to_string() }).collect();
         // A lost reply is safe to retry with its id.
@@ -744,12 +756,11 @@ impl ChatBuffer {
         });
         let measure = ed.var("chat-measure").and_then(Value::as_f64).filter(|n| *n > 0.0).map(|n| n as f32 * m.width("abcdefghijklmnopqrstuvwxyz", Face::AssistantText) / 26.0);
         // The report each finished run ends with (chat-report): entry index → its words.
-        let reports = if ed.var_bool("chat-report") {
-            let min_words = ed.var("chat-report-min-words").and_then(Value::as_u64).unwrap_or(80) as usize;
-            report_entries(&self.entries, self.running(), min_words)
-        } else {
-            HashMap::new()
-        };
+        // Whiteboard Defense turns (never reports) and its state, worked out once per rebuild.
+        let (scan, found) = self.report_map(ed);
+        let reports = if ed.var_bool("chat-report") { found.clone() } else { HashMap::new() };
+        self.wb = self.whiteboard_of(ed, scan, &found);
+        let wb_turns = self.wb.turns.clone();
         // The report's surface: chat-report-background, a color or "none" (a rule above it
         // instead); unset, the theme's own (report_bg).
         let report_bg = match ed.var("chat-report-background") {
@@ -903,6 +914,7 @@ impl ChatBuffer {
                                     continue;
                                 }
                                 if report.is_none()
+                                    && wb_turns.contains(&ei)
                                     && let Some(turn) = crate::chat_whiteboard::parse_turn(text)
                                 {
                                     for l in whiteboard_lines(&turn, t, &m, self.text_w, measure, diagrams) {
@@ -1719,7 +1731,7 @@ fn finished_reply(entries: &[Entry], running: bool) -> Option<Result<String, Str
 /// message with text, once the run is over and if it has the report shape or at least
 /// `min_words`. Entry index → its words. Prompts sent while a run goes on (queued) steer it
 /// rather than end it.
-fn report_entries(entries: &[Entry], running: bool, min_words: usize) -> HashMap<usize, usize> {
+fn report_entries(entries: &[Entry], running: bool, min_words: usize, whiteboard_turns: &HashSet<usize>) -> HashMap<usize, usize> {
     let words = |e: &Entry| match e {
         Entry::Assistant { blocks, .. } => blocks.iter().map(|b| if let AssistantContent::Text { text, .. } = b { text.split_whitespace().count() } else { 0 }).sum(),
         _ => 0,
@@ -1729,10 +1741,7 @@ fn report_entries(entries: &[Entry], running: bool, min_words: usize) -> HashMap
     let mut finish = |last: &mut Option<usize>| {
         if let Some(i) = last.take() {
             // Whiteboard Defense turns render with their own cards, not as task reports.
-            let is_whiteboard = matches!(&entries[i], Entry::Assistant { blocks, .. } if blocks.iter().any(|b| {
-                matches!(b, AssistantContent::Text { text, .. } if crate::chat_whiteboard::parse_turn(text).is_some())
-            }));
-            if is_whiteboard {
+            if whiteboard_turns.contains(&i) {
                 return;
             }
             let n = words(&entries[i]);
@@ -3193,8 +3202,21 @@ impl ChatBuffer {
 
     /// The chat's reports (as chat-report finds them): (entry, text), oldest first.
     pub fn reports(&self, ed: &Editor) -> Vec<(usize, String)> {
+        self.report_texts(&self.report_map(ed).1)
+    }
+
+    /// The chat's Whiteboard Defense turns and the rest of [`crate::chat_whiteboard::scan`],
+    /// and its reports (entry → words), which leave those turns out.
+    fn report_map(&self, ed: &Editor) -> (crate::chat_whiteboard::Scan, HashMap<usize, usize>) {
+        let scan = crate::chat_whiteboard::scan(&self.entries, &self.node.state.custom, self.running(), &crate::chat_whiteboard::skill_name(ed));
         let min_words = ed.var("chat-report-min-words").and_then(Value::as_u64).unwrap_or(80) as usize;
-        let mut out: Vec<(usize, String)> = report_entries(&self.entries, self.running(), min_words).into_keys().filter_map(|e| self.report_text(e).map(|t| (e, t))).collect();
+        let found = report_entries(&self.entries, self.running(), min_words, &scan.turns);
+        (scan, found)
+    }
+
+    /// `found`'s reports with their text, oldest first.
+    fn report_texts(&self, found: &HashMap<usize, usize>) -> Vec<(usize, String)> {
+        let mut out: Vec<(usize, String)> = found.keys().filter_map(|e| self.report_text(*e).map(|t| (*e, t))).collect();
         out.sort_by_key(|(e, _)| *e);
         out
     }
@@ -3365,6 +3387,11 @@ impl ChatBuffer {
     /// Current Whiteboard Defense state for this chat (active defense, completed runs, fresh
     /// examiners, pending changes, checkpoint nudge, PoC).
     pub fn whiteboard_state(&self, ed: &Editor) -> crate::chat_whiteboard::State {
+        let (scan, found) = self.report_map(ed);
+        self.whiteboard_of(ed, scan, &found)
+    }
+
+    fn whiteboard_of(&self, ed: &Editor, scan: crate::chat_whiteboard::Scan, found: &HashMap<usize, usize>) -> crate::chat_whiteboard::State {
         let enabled = ed.var_bool("chat-whiteboard");
         let nudge = ed.var_str("chat-whiteboard-nudge").unwrap_or_else(|| "auto".into());
         let threshold = ed.var("chat-whiteboard-threshold").and_then(Value::as_u64).unwrap_or(4) as usize;
@@ -3372,8 +3399,38 @@ impl ChatBuffer {
             Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
             _ => Vec::new(),
         };
-        let reports = self.reports(ed);
-        crate::chat_whiteboard::analyze(&self.entries, &self.node.state.custom, &reports, self.running(), enabled, &nudge, threshold, &sensitive)
+        let reports = self.report_texts(found);
+        crate::chat_whiteboard::analyze(scan, &self.entries, &reports, self.running(), enabled, &nudge, threshold, &sensitive)
+    }
+
+    /// Once a run seen here has ended: each defense it finished fires `chat-whiteboard-finished`
+    /// (and tells a fresh examiner's author chat), once.
+    fn whiteboard_finished(&mut self, ed: &mut Editor) {
+        let Some(from) = self.whiteboard_hook_from else { return };
+        if self.running() {
+            return;
+        }
+        let state = self.whiteboard_state(ed);
+        let newly: Vec<_> = state.completed.into_iter().filter(|c| c.summary_entry >= from).collect();
+        let Some(last) = newly.last() else { return };
+        self.whiteboard_hook_from = Some(last.summary_entry + 1);
+        let chat_id = self.chat_id();
+        let source_chat = state.source.map(|s| s.chat);
+        ed.main_sender().send(move |ed| {
+            for done in newly {
+                if let Some(src) = &source_chat {
+                    crate::chat_whiteboard::notify_source_done(ed, src, &chat_id, done.outcome);
+                }
+                let payload = serde_json::json!({
+                    "chat": chat_id,
+                    "entry": done.report_entry.map(|e| e + 1),
+                    "outcome": done.outcome.name(),
+                    "verdicts": done.verdicts.iter().map(|(t, v)| serde_json::json!({"topic": t, "verdict": v.name()})).collect::<Vec<_>>(),
+                    "changes_wanted": done.changes_wanted,
+                });
+                ed.run_hook("chat-whiteboard-finished", &payload);
+            }
+        });
     }
 
     /// Whiteboard Defense state as scripts see it (`serpis.chat.whiteboard()`).
@@ -3450,7 +3507,7 @@ impl ChatBuffer {
         opts.mode = Some(mode);
         opts.questions = Some(questions);
         let opening = opts.entry.and_then(|e| self.report_text(e)).map(|t| crate::chat_review::opening_of(&t));
-        let skill = ed.var_str("chat-whiteboard-skill").filter(|s| !s.is_empty()).unwrap_or_else(|| "whiteboard".into());
+        let skill = crate::chat_whiteboard::skill_name(ed);
         let prompt = crate::chat_whiteboard::start_prompt(&skill, &opts, opening.as_deref());
         self.append_entry(
             crate::chat_whiteboard::ENTRY,
@@ -4411,7 +4468,7 @@ impl ChatBuffer {
             }
         }
         let facts = if f.fresh {
-            "Fresh read-only examiner chat (grounds in git diff; another vendor avoids author blind spots)  ·  M-v model"
+            "Fresh examiner chat, told not to edit this checkout (grounds in git diff; another vendor avoids author blind spots)  ·  M-v model"
         } else {
             "Runs in this chat (keeps prompt cache warm, grounds in git diff)  ·  M-m mode  ·  M-q count  ·  M-e fresh"
         };
@@ -4760,7 +4817,7 @@ impl Buffer for ChatBuffer {
         let settings = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            for name in ["chat-measure", "chat-diagrams", "chat-diagrams-max-lines", "chat-report", "chat-report-min-words", "chat-report-scale", "chat-report-background"] {
+            for name in ["chat-measure", "chat-diagrams", "chat-diagrams-max-lines", "chat-report", "chat-report-min-words", "chat-report-scale", "chat-report-background", "chat-whiteboard", "chat-whiteboard-nudge", "chat-whiteboard-threshold", "chat-whiteboard-sensitive", "chat-whiteboard-skill"] {
                 ed.var(name).map(Value::to_string).hash(&mut h);
             }
             h.finish()
@@ -4794,28 +4851,7 @@ impl Buffer for ChatBuffer {
         let left = rect.center().x - col_w / 2.0;
         // Whiteboard Defense state (active defense, completed outcomes, fresh runs, pending
         // changes, checkpoint nudge, PoC).
-        let wb = self.whiteboard_state(ed);
-        if wb.completed.len() > self.whiteboard_done_notified {
-            let newly: Vec<_> = wb.completed[self.whiteboard_done_notified..].to_vec();
-            self.whiteboard_done_notified = wb.completed.len();
-            let chat_id = self.chat_id();
-            let source_chat = wb.source.as_ref().map(|s| s.chat.clone());
-            ed.main_sender().send(move |ed| {
-                for done in newly {
-                    if let Some(src) = &source_chat {
-                        crate::chat_whiteboard::notify_source_done(ed, src, &chat_id, done.outcome);
-                    }
-                    let payload = serde_json::json!({
-                        "chat": chat_id,
-                        "entry": done.report_entry.map(|e| e + 1),
-                        "outcome": done.outcome.name(),
-                        "verdicts": done.verdicts.iter().map(|(t, v)| serde_json::json!({"topic": t, "verdict": v.name()})).collect::<Vec<_>>(),
-                        "changes_wanted": done.changes_wanted,
-                    });
-                    ed.run_hook("chat-whiteboard-finished", &payload);
-                }
-            });
-        }
+        let wb = self.wb.clone();
         // Above the text: setup form, comment being written, active defense bar, or waiting review.
         let review_h = self.review_header_h(k, wb.active.is_some());
         let card = Rect::from_min_max(egui::pos2(left, rect.bottom() - 14.0 * k - text_h - toolbar_h - att_h - review_h), egui::pos2(left + col_w, rect.bottom() - 14.0 * k));
@@ -5917,12 +5953,12 @@ mod tests {
         let mut entries = vec![Entry::User { text: "review".into(), queued: false, images: vec![] }, said(report), said(""), tool, said("")];
         entries.push(Entry::Info { text: "Antigravity went on by itself".into(), tone: Tone::OwnTurn });
         entries.push(said("Command finished."));
-        let reports = report_entries(&entries, false, 80);
+        let reports = report_entries(&entries, false, 80, &HashSet::new());
         assert!(reports.contains_key(&1), "{reports:?}");
         assert_eq!(reports.len(), 1, "the short reply of the turn it started isn't one: {reports:?}");
         // A plain notice (a compaction, say) doesn't end the run.
         entries[5] = Entry::Info { text: "Compacted".into(), tone: Tone::Meta };
-        assert!(report_entries(&entries, false, 80).is_empty());
+        assert!(report_entries(&entries, false, 80, &HashSet::new()).is_empty());
     }
 
     #[test]
@@ -6040,7 +6076,8 @@ mod tests {
             cache: None,
             elapsed_ms: None,
         };
-        assert!(report_entries(&[entry], false, 80).is_empty(), "a whiteboard turn shouldn't become a report");
+        assert!(report_entries(std::slice::from_ref(&entry), false, 80, &HashSet::from([0])).is_empty(), "a whiteboard turn shouldn't become a report");
+        assert_eq!(report_entries(&[entry], false, 80, &HashSet::new()).len(), 1, "outside a defense, the same words are an ordinary report");
 
         let t = crate::theme::Theme::default();
         let m = Measure::Chars(8.0);
@@ -6076,16 +6113,16 @@ mod tests {
         let entries = vec![user("go", false), said("Looking."), said(&long), user("again", false), said("done"), user("more", false), said(&long)];
         // The first run's last message is long: its report. "done" is too short. The last run
         // still goes on.
-        assert_eq!(report_entries(&entries, true, 80).into_iter().collect::<Vec<_>>(), vec![(2, 100)]);
-        let mut done = report_entries(&entries, false, 80).into_iter().collect::<Vec<_>>();
+        assert_eq!(report_entries(&entries, true, 80, &HashSet::new()).into_iter().collect::<Vec<_>>(), vec![(2, 100)]);
+        let mut done = report_entries(&entries, false, 80, &HashSet::new()).into_iter().collect::<Vec<_>>();
         done.sort();
         assert_eq!(done, vec![(2, 100), (6, 100)]);
         // Only the last message of a run: narration before it is not a report.
         let entries = vec![user("go", false), said(&long), said("short"), user("next", false)];
-        assert!(report_entries(&entries, false, 80).is_empty());
+        assert!(report_entries(&entries, false, 80, &HashSet::new()).is_empty());
         // A prompt queued while it runs steers the run; it does not end it.
         let entries = vec![user("go", false), said(&long), user("also this", true), said(&long)];
-        assert_eq!(report_entries(&entries, false, 80).into_keys().collect::<Vec<_>>(), vec![3]);
+        assert_eq!(report_entries(&entries, false, 80, &HashSet::new()).into_keys().collect::<Vec<_>>(), vec![3]);
     }
 
     #[test]
@@ -6098,24 +6135,24 @@ mod tests {
             assert!(words < 80);
             assert!(shaped_report(text).is_some());
             let entries = vec![said(text)];
-            assert_eq!(report_entries(&entries, false, 80).get(&0), Some(&words), "{text}");
-            assert_eq!(report_entries(&entries, false, usize::MAX).get(&0), Some(&words));
-            assert!(report_entries(&entries, true, 80).is_empty());
+            assert_eq!(report_entries(&entries, false, 80, &HashSet::new()).get(&0), Some(&words), "{text}");
+            assert_eq!(report_entries(&entries, false, usize::MAX, &HashSet::new()).get(&0), Some(&words));
+            assert!(report_entries(&entries, true, 80, &HashSet::new()).is_empty());
         }
         // Shape does not promote an earlier message when the final reply is unshaped.
-        assert!(report_entries(&[said(screenshot), said("done")], false, 80).is_empty());
+        assert!(report_entries(&[said(screenshot), said("done")], false, 80, &HashSet::new()).is_empty());
         // An ordinary reply still qualifies by length alone.
-        assert!(report_entries(&[said(&"word ".repeat(79))], false, 80).is_empty());
-        assert_eq!(report_entries(&[said(&"word ".repeat(80))], false, 80).get(&0), Some(&80));
+        assert!(report_entries(&[said(&"word ".repeat(79))], false, 80, &HashSet::new()).is_empty());
+        assert_eq!(report_entries(&[said(&"word ".repeat(80))], false, 80, &HashSet::new()).get(&0), Some(&80));
         // A new prompt closes the previous run even while the next one is running.
         let entries = vec![said(screenshot), Entry::User { text: "next".into(), queued: false, images: Vec::new() }, said("Done: next task.")];
-        assert_eq!(report_entries(&entries, true, 80).into_iter().collect::<Vec<_>>(), vec![(0, screenshot.split_whitespace().count())]);
+        assert_eq!(report_entries(&entries, true, 80, &HashSet::new()).into_iter().collect::<Vec<_>>(), vec![(0, screenshot.split_whitespace().count())]);
         // Report shape is recognized in any text block, with all words counted.
         let mut reply = said("A short introduction.");
         if let Entry::Assistant { blocks, .. } = &mut reply {
             blocks.push(AssistantContent::Text { text: screenshot.into(), text_signature: None });
         }
-        assert_eq!(report_entries(&[reply], false, usize::MAX).get(&0), Some(&(3 + screenshot.split_whitespace().count())));
+        assert_eq!(report_entries(&[reply], false, usize::MAX, &HashSet::new()).get(&0), Some(&(3 + screenshot.split_whitespace().count())));
     }
 
     #[test]

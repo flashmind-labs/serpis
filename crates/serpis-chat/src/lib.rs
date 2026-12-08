@@ -768,18 +768,7 @@ impl Chat {
             let list = serpis_agent::skills::for_prompt(&ours, "Read");
             // Each task ends with a report in the skill's shape (chat-report-skill).
             let theirs = if host.var_bool("chat-report-skill", true) { theirs } else { Default::default() };
-            let nudge = host.var_str("chat-whiteboard-nudge").unwrap_or_else(|| "auto".into());
-            let mut parts = Vec::new();
-            if !list.is_empty() {
-                parts.push(list);
-            }
-            if let Some(rule) = serpis_agent::skills::report_rule(&ours, &theirs) {
-                parts.push(rule);
-            }
-            if let Some(rule) = serpis_agent::skills::whiteboard_rule(&ours, &nudge) {
-                parts.push(rule);
-            }
-            parts.join("\n\n")
+            std::iter::once(list).chain(serpis_agent::skills::rules(&ours, &theirs, &whiteboard_nudge(host))).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
         });
         let launch = serpis_agent::claude_code::Launch {
             binary,
@@ -859,18 +848,7 @@ impl Chat {
                 Vec::new()
             };
             let list = serpis_agent::skills::for_prompt(&skills, tool_hint);
-            let nudge = host.var_str("chat-whiteboard-nudge").unwrap_or_else(|| "auto".into());
-            let mut parts = Vec::new();
-            if !list.is_empty() {
-                parts.push(list);
-            }
-            if let Some(rule) = serpis_agent::skills::report_rule(&skills, &Default::default()) {
-                parts.push(rule);
-            }
-            if let Some(rule) = serpis_agent::skills::whiteboard_rule(&skills, &nudge) {
-                parts.push(rule);
-            }
-            parts.join("\n\n")
+            std::iter::once(list).chain(serpis_agent::skills::rules(&skills, &Default::default(), &whiteboard_nudge(host))).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
         })
     }
 
@@ -1212,15 +1190,9 @@ impl Chat {
             if !s.is_empty() {
                 opts.sections.insert("skills".into(), s);
             }
-            // Each task ends with a report in the skill's shape (chat-report-skill).
-            if let Some(rule) = serpis_agent::skills::report_rule(&skills, &Default::default()) {
-                opts.guidelines.push(rule);
-            }
-            // Agent-suggested Whiteboard Defense on complex reports (chat-whiteboard-nudge).
-            let nudge = host.var_str("chat-whiteboard-nudge").unwrap_or_else(|| "auto".into());
-            if let Some(rule) = serpis_agent::skills::whiteboard_rule(&skills, &nudge) {
-                opts.guidelines.push(rule);
-            }
+            // Each task ends with a report in the skill's shape (chat-report-skill), which may
+            // ask for a Whiteboard Defense (chat-whiteboard-nudge).
+            opts.guidelines.extend(serpis_agent::skills::rules(&skills, &Default::default(), &whiteboard_nudge(host)));
         }
         serpis_agent::system_prompt::build_system_prompt(tools, &self.cwd, &opts)
     }
@@ -2172,6 +2144,11 @@ pub fn without_context(text: &str) -> &str {
 
 /// What a chat stopped at a usage limit says when it goes on after it resets.
 pub const LIMIT_CONTINUE_PROMPT: &str = "Your usage limit has reset. Continue where you left off.";
+
+/// When an agent may flag a report for a Whiteboard Defense (chat-whiteboard-nudge).
+fn whiteboard_nudge(host: &dyn Host) -> String {
+    host.var_str("chat-whiteboard-nudge").unwrap_or_else(|| "auto".into())
+}
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
