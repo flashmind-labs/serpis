@@ -711,6 +711,7 @@ impl ChatBuffer {
         self.node.post(Request::Append { chat: self.node.chat.clone(), kind: kind.to_string(), data: data.clone() });
         // Read back at once, before the node's next state says it.
         self.node.state.custom.push((kind.to_string(), data));
+        self.dirty = true;
     }
 
     /// Whether a turn cut off by its node stopping (a crash, a reboot) continues on its own.
@@ -3407,7 +3408,14 @@ impl ChatBuffer {
     /// (and tells a fresh examiner's author chat), once.
     fn whiteboard_finished(&mut self, ed: &mut Editor) {
         let Some(from) = self.whiteboard_hook_from else { return };
-        if self.running() {
+        if self.running() || self.entries.len() <= from {
+            return;
+        }
+        let skill = crate::chat_whiteboard::skill_name(ed);
+        let typed = format!("/skill:{skill}");
+        let has_defense = self.node.state.custom.iter().any(|(k, v)| k == crate::chat_whiteboard::ENTRY && v["kind"] == "started")
+            || self.entries.iter().any(|e| matches!(e, Entry::User { text, .. } if text.trim_start().starts_with(&typed)));
+        if !has_defense {
             return;
         }
         let state = self.whiteboard_state(ed);
