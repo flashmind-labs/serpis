@@ -146,8 +146,13 @@ pub type ToolRef = Arc<dyn AgentTool>;
 /// Return type of [`AgentTool::execute`].
 pub type BoxFutureResult = BoxFuture<'static, anyhow::Result<ToolResult>>;
 
-/// The default coding tool set, in pi's order (`read, bash, edit, write`) plus the read-only
-/// helpers and `web_search`.
+/// Built-in tools a chat doesn't get unless the person turns them on (agent-disabled-tools'
+/// default). As in pi, `grep`, `find` and `ls` are for chats without `bash`, a read-only one;
+/// next to it they are three more tools that do what it does.
+pub const DEFAULT_DISABLED_TOOLS: [&str; 3] = ["grep", "find", "ls"];
+
+/// Every built-in tool, in pi's order (`read, bash, edit, write`), then the read-only helpers
+/// ([`DEFAULT_DISABLED_TOOLS`]) and `web_search`.
 pub fn builtin_tools() -> Vec<ToolRef> {
     vec![
         Arc::new(read::ReadTool::default()),

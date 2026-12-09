@@ -531,7 +531,11 @@ impl Host for NodeHost<'_> {
                 tools.push(Arc::new(LentTool { spec: spec.clone(), client: *client, chat: self.chat.to_string(), msgs: self.msgs.clone() }));
             }
         }
-        let disabled: Vec<String> = self.var("agent-disabled-tools").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        // Unset: the default. Set: its names, where Lua's `{}` (a JSON object) is none.
+        let disabled: Vec<String> = match self.var("agent-disabled-tools") {
+            None => serpis_agent::DEFAULT_DISABLED_TOOLS.map(String::from).to_vec(),
+            Some(v) => serde_json::from_value(v).unwrap_or_default(),
+        };
         tools.retain(|t| !disabled.iter().any(|d| d == t.name()));
         tools
     }
