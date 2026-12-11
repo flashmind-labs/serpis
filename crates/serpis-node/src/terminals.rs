@@ -190,12 +190,13 @@ pub fn spawn_shell(cwd: &Path, cols: u16, rows: u16, integration: bool) -> Resul
     let arg0 = CString::new(format!("-{base}"))?;
     let cwd_c = CString::new(cwd.as_os_str().as_encoded_bytes())?;
     let mut env: Vec<CString> = std::env::vars()
-        .filter(|(k, _)| !matches!(k.as_str(), "TERM" | "COLORTERM" | "TERM_PROGRAM"))
+        .filter(|(k, _)| !matches!(k.as_str(), "TERM" | "COLORTERM" | "TERM_PROGRAM" | "TERM_PROGRAM_VERSION"))
         .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
         .collect();
     env.push(CString::new("TERM=xterm-256color")?);
     env.push(CString::new("COLORTERM=truecolor")?);
     env.push(CString::new("TERM_PROGRAM=serpis")?);
+    env.push(CString::new(concat!("TERM_PROGRAM_VERSION=", env!("CARGO_PKG_VERSION")))?);
     // zsh reads $ZDOTDIR/.zshenv first; serpis's puts ZDOTDIR back and adds the prompt marks.
     if let Some(dir) = (integration && base == "zsh").then(install_shell_integration).flatten() {
         env.retain(|e| !e.as_bytes().starts_with(b"ZDOTDIR="));

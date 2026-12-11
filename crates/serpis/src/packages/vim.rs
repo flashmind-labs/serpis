@@ -208,9 +208,9 @@ fn install_keymaps(ed: &mut Editor) {
         ed.bind("vim-insert:terminal", k, c, o);
     }
     ed.bind("vim-normal:terminal", "C-c C-z", "terminal-cycle-escape", o);
-    ed.bind("vim-insert:terminal", "C-w", "vim-terminal-passthrough", o);
-    ed.bind("vim-insert:terminal", "C-u", "vim-terminal-passthrough", o);
-    ed.bind("vim-insert:terminal", "C-r", "vim-terminal-passthrough", o);
+    for k in ["C-w", "C-u", "C-r", "C-g", "C-h", "C-x"] {
+        ed.bind("vim-insert:terminal", k, "vim-terminal-passthrough", o);
+    }
     for (k, c) in [
         (":", "vim-ex"),
         ("C-w h", "windmove-left"),
@@ -324,10 +324,11 @@ fn install_commands(ed: &mut Editor) {
         }
         Ok(())
     });
-    ed.define_command("terminal-escape", "ESC in a terminal: to the program or to vim normal state, per terminal-escape.", o, |ed, _| {
+    ed.define_command("terminal-escape", "ESC in a terminal: to the program or to vim normal state, per terminal-escape.", o, |ed, a: &Args| {
         let id = ed.current_buffer();
         if escape_to_program(ed, id) {
-            send_escape(ed, id);
+            let k = a.keys.last().cloned().unwrap_or_else(|| KeyChord::named("escape"));
+            ed.with_buffer(id, |b, ed| b.handle_key(&k, ed));
         } else {
             ed.call("vim-normal-state");
         }
@@ -353,7 +354,7 @@ fn install_commands(ed: &mut Editor) {
             m.vars.insert("terminal-escape".into(), json!(next));
         }
         ed.message(match next {
-            "auto" => "ESC: auto (to the program when it is full-screen, else normal state)",
+            "auto" => "ESC: auto (to full-screen apps, coding agents and interactive TUIs, else normal state)",
             "terminal" => "ESC: always to the program (C-c ESC for normal state)",
             _ => "ESC: always to serpis normal state (C-c ESC sends it to the program)",
         });
@@ -390,7 +391,7 @@ fn escape_to_program(ed: &mut Editor, id: BufferId) -> bool {
     match escape_mode(ed, id).as_str() {
         "terminal" => true,
         "serpis" => false,
-        _ => ed.with_buffer_as::<crate::buffers::terminal::TerminalBuffer, bool>(id, |t, _| t.alt_screen()).unwrap_or(false),
+        _ => ed.with_buffer_as::<crate::buffers::terminal::TerminalBuffer, bool>(id, |t, _| t.program_owns_escape()).unwrap_or(false),
     }
 }
 

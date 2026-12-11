@@ -187,6 +187,34 @@ pub fn format_seq(seq: &[KeyChord]) -> String {
     seq.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
 }
 
+fn shift_ascii(c: char) -> char {
+    match c {
+        'a'..='z' => c.to_ascii_uppercase(),
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        '`' => '~',
+        other => other,
+    }
+}
+
 /// Convert an egui key + modifiers into a chord. Printable keys without command modifiers
 /// return `None`: they arrive as `Event::Text` instead (which respects keyboard layouts).
 pub fn chord_from_egui(key: egui::Key, m: egui::Modifiers) -> Option<KeyChord> {
@@ -202,7 +230,7 @@ pub fn chord_from_egui(key: egui::Key, m: egui::Modifiers) -> Option<KeyChord> {
         if !mods.is_command() {
             return None;
         }
-        let c = if mods.shift && c.is_ascii_alphabetic() { c.to_ascii_uppercase() } else { c };
+        let c = if mods.shift { shift_ascii(c) } else { c };
         // Shift is folded into the character: `A` for letters, the shifted symbol otherwise.
         Some(KeyChord {
             mods: Mods { shift: false, ..mods },
@@ -312,5 +340,22 @@ mod tests {
         }
         assert_eq!("S-a".parse::<KeyChord>().unwrap(), KeyChord::ch('A'));
         assert_eq!(parse_seq("C-x C-f").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn shifted_symbols_fold_with_modifiers() {
+        let ctrl_shift = egui::Modifiers { ctrl: true, shift: true, ..egui::Modifiers::NONE };
+        let alt_shift = egui::Modifiers { alt: true, shift: true, ..egui::Modifiers::NONE };
+        assert_eq!(chord_from_egui(egui::Key::Minus, ctrl_shift), Some("C-_".parse().unwrap()));
+        assert_eq!(chord_from_egui(egui::Key::Num6, ctrl_shift), Some("C-^".parse().unwrap()));
+        assert_eq!(chord_from_egui(egui::Key::Num2, ctrl_shift), Some("C-@".parse().unwrap()));
+        assert_eq!(chord_from_egui(egui::Key::Slash, ctrl_shift), Some("C-?".parse().unwrap()));
+        assert_eq!(chord_from_egui(egui::Key::Period, alt_shift), Some("M->".parse().unwrap()));
+        assert_eq!(chord_from_egui(egui::Key::Comma, alt_shift), Some("M-<".parse().unwrap()));
+        if cfg!(target_os = "macos") {
+            let cmd_shift = egui::Modifiers { mac_cmd: true, command: true, shift: true, ..egui::Modifiers::NONE };
+            assert_eq!(chord_from_egui(egui::Key::Equals, cmd_shift), Some("s-+".parse().unwrap()));
+            assert_eq!(chord_from_egui(egui::Key::Backslash, cmd_shift), Some("s-|".parse().unwrap()));
+        }
     }
 }

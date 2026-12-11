@@ -393,7 +393,6 @@ fn draw_window(ui: &mut egui::Ui, ed: &mut Editor, w: WindowId, rect: Rect) {
     }
     ed.windows[w].rect = rect;
     ed.drop_targets.push(crate::mouse::DropTarget::Window(w, rect));
-    let focused = ed.focused == w && ed.minibuffer.is_none() && !ed.sidebar.focused;
     let is_focus_win = ed.focused == w;
     // A prompt previewing in the window (minibuffer-preview "window"): what it previews, in
     // its place, until the prompt closes.
@@ -640,6 +639,8 @@ fn draw_window(ui: &mut egui::Ui, ed: &mut Editor, w: WindowId, rect: Rect) {
     if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(body) && (ed.focused != w || ed.selected.is_some() || ed.sidebar.focused) {
         ed.focus_window(w);
     }
+    let focused = ed.focused == w && ed.minibuffer.is_none() && !ed.sidebar.focused;
+    let outline = if ed.focused == w { crate::chrome::tint(theme.accent, 0.55) } else { theme.border };
     if let Some(p) = &preview {
         ui.painter().rect_filled(body, 0.0, theme.bg_alt);
         ed.debug_rects.insert("minibuffer-preview".into(), body);

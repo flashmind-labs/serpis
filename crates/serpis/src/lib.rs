@@ -127,7 +127,10 @@ pub fn bootstrap(ed: &mut Editor) {
     ed.defvar("keybinding-scheme", json!("regular"), "Active keybinding scheme: regular, emacs or vim.");
     ed.defvar("prefix-passthrough-modes", json!(["terminal"]), "Major modes whose prefix keys also belong to the program: an unbound continuation (C-c q) is sent to it, and a lone prefix after prefix-passthrough-timeout.");
     ed.defvar("prefix-passthrough-timeout", json!(0.0), "Seconds before a lone prefix key in a passthrough buffer is sent to the program (0: wait for the next key, like Emacs; C-c C-c sends C-c).");
-    ed.defvar("terminal-escape", json!("auto"), "Where ESC goes in a terminal in vim insert state: \"auto\" (the program when it is full-screen, else vim normal state), \"terminal\" or \"serpis\". C-c C-z cycles it per terminal.");
+    ed.defvar("terminal-escape", json!("auto"), "Where ESC goes in a terminal in vim insert state: \"auto\" (the program when it is full-screen, a coding agent, or an interactive TUI using mouse tracking or Kitty keyboard protocol; else vim normal state), \"terminal\" or \"serpis\". C-c C-z cycles it per terminal.");
+    ed.defvar("terminal-ctrl-c-prefix", json!(true), "Treat C-c as a prefix in terminals (C-c C-c sends C-c, C-c C-k enters copy mode, C-c ESC toggles vim state). Off: a single C-c goes straight to the terminal (use s-K to toggle copy mode).");
+    ed.defvar("terminal-clipboard-write", json!(true), "Allow terminal programs to copy to the system clipboard via OSC 52 / OSC 5522.");
+    ed.defvar("terminal-scroll-multiplier", json!(1.0), "Mouse wheel and trackpad scroll speed multiplier in terminals.");
     ed.defvar("leader-key", json!("SPC"), "The key `<leader>` stands for in key bindings (vim normal state uses `<leader> b b`, ...). \"\" turns leader bindings off.");
     ed.defvar("config-auto-reload", json!(false), "Reload init.lua, the Lua extensions and Rust plugins when their files change (watching the config folder). Off: they reload on reload-config or reload-extensions only.");
     ed.defvar("perf-slow-frame-ms", json!(100.0), "Frames slower than this many milliseconds are logged with where their time went (serpis.debug.slow_frames()).");
@@ -147,6 +150,7 @@ pub fn bootstrap(ed: &mut Editor) {
             Some("scroll-animation-time") => text::set_scroll_time(ed.var("scroll-animation-time").and_then(Value::as_f64).unwrap_or(0.2) as f32),
             Some("cursor-block-fixed-width") => text::set_block_fixed(ed.var("cursor-block-fixed-width").and_then(Value::as_bool).unwrap_or(true)),
             Some("scroll-margin") => text::set_scroll_margin(ed.var("scroll-margin").and_then(Value::as_u64).unwrap_or(10) as u32),
+            Some("terminal-ctrl-c-prefix") => packages::apply_terminal_ctrl_c(ed),
             _ => {}
         }
         None

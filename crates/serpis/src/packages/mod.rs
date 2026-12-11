@@ -15,6 +15,7 @@ use crate::minibuffer::Candidate;
 
 pub const SCHEME_OWNER: &str = "scheme";
 pub const BASE_OWNER: &str = "base";
+const TERMINAL_CTRL_C_OWNER: &str = "terminal-ctrl-c";
 pub const SCHEMES: [&str; 3] = ["regular", "emacs", "vim"];
 
 /// Maps whose buffers edit text with the shared editing commands.
@@ -128,8 +129,9 @@ pub fn install_base(ed: &mut Editor) {
             Ok(())
         });
     }
-    // The terminal gets Cmd-v as a paste and Cmd-c as copy-mode copy.
+    // The terminal gets Cmd-v as a paste, Cmd-c as copy-mode copy, and Cmd-Shift-K for copy mode.
     ed.bind("terminal", "s-c", "terminal-copy", o);
+    ed.bind("terminal", "s-K", "terminal-toggle-copy-mode", o);
     ed.define_command("set-keybinding-scheme", "Switch between the regular, emacs and vim schemes.", crate::editor::BUILTIN, |ed, a| {
         match a.str(0) {
             Some(s) => set_scheme(ed, s),
@@ -159,5 +161,16 @@ pub fn set_scheme(ed: &mut Editor, scheme: &str) {
         _ => regular::install(ed),
     }
     ed.set_var("keybinding-scheme", Value::String(scheme.to_string()));
+    apply_terminal_ctrl_c(ed);
     ed.message(format!("Keybinding scheme: {scheme}"));
+}
+
+/// Apply `terminal-ctrl-c-prefix`: when false, a single C-c goes straight to the terminal
+/// instead of waiting for a `C-c ...` prefix continuation.
+pub fn apply_terminal_ctrl_c(ed: &mut Editor) {
+    ed.remove_owner(TERMINAL_CTRL_C_OWNER);
+    if !ed.var_bool("terminal-ctrl-c-prefix") {
+        ed.bind("terminal", "C-c", "send-key-to-buffer", TERMINAL_CTRL_C_OWNER);
+        ed.bind("vim-insert:terminal", "C-c", "send-key-to-buffer", TERMINAL_CTRL_C_OWNER);
+    }
 }

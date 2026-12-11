@@ -9,12 +9,13 @@ use crate::packages::vim;
 pub struct App {
     pub ed: Editor,
     frame_start: Option<std::time::Instant>,
+    last_title: String,
     _rt: Option<tokio::runtime::Runtime>,
 }
 
 impl App {
     pub fn new(ed: Editor, rt: tokio::runtime::Runtime) -> Self {
-        App { ed, frame_start: None, _rt: Some(rt) }
+        App { ed, frame_start: None, last_title: String::new(), _rt: Some(rt) }
     }
 }
 
@@ -50,7 +51,7 @@ impl eframe::App for App {
                     ed.drag = None;
                 }
                 ev @ Event::Key { key: egui::Key::Escape, .. } if popup_open => keep.push(ev),
-                Event::Key { key, pressed: true, modifiers, .. } => {
+                Event::Key { key, pressed: true, repeat, modifiers, .. } => {
                     let Some(chord) = chord_from_egui(key, modifiers) else { continue };
                     // Option+letter types characters on macOS unless the chord is bound
                     // (or the buffer is a terminal, where Meta is meaningful).
@@ -64,9 +65,18 @@ impl eframe::App for App {
                     }
                     // Option+key also emits its character (e.g. "å"); Ctrl/Cmd do not.
                     ed.skip_text = meta_only && matches!(chord.key, crate::keys::Key::Char(_));
+                    ed.key_repeat = repeat;
                     ed.handle_chord(chord);
+                    ed.key_repeat = false;
                 }
-                Event::Key { .. } => {}
+                Event::Key { key, pressed: false, modifiers, .. } => {
+                    if ed.minibuffer.is_none() && !ed.sidebar.focused {
+                        let id = ed.current_buffer();
+                        ed.with_buffer_as::<crate::buffers::terminal::TerminalBuffer, _>(id, |t, _| {
+                            t.handle_key_release(key, modifiers);
+                        });
+                    }
+                }
                 Event::Text(t) => {
                     if std::mem::take(&mut ed.skip_text) {
                         continue;
@@ -112,7 +122,10 @@ impl eframe::App for App {
             let id = self.ed.current_buffer();
             if self.ed.meta(id).is_some() { format!("{} — serpis", self.ed.buffer_display_name(id)) } else { "serpis".into() }
         };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

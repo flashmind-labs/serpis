@@ -251,6 +251,8 @@ pub struct Editor {
     pub plugins: crate::plugins::PluginManager,
     /// Text events to skip because a meta chord already consumed their key press.
     pub(crate) skip_text: bool,
+    /// True while dispatching an auto-repeated key event (for Kitty keyboard Repeat events).
+    pub(crate) key_repeat: bool,
     pub cwd: std::path::PathBuf,
     /// Key sequence capture for `describe-key`.
     pub(crate) describe_key_pending: bool,
@@ -372,6 +374,7 @@ impl Editor {
             lua: None,
             plugins: crate::plugins::PluginManager::default(),
             skip_text: false,
+            key_repeat: false,
             cwd: std::env::current_dir().unwrap_or_default(),
             describe_key_pending: false,
             injected_events: Vec::new(),

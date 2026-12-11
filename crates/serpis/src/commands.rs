@@ -1481,6 +1481,30 @@ pub fn install(ed: &mut Editor) {
             with_terminal(ed, |t, ed| t.exit_copy_mode(&ed.ctx))
         }
     });
+    ed.define_command("terminal-toggle-copy-mode", "Toggle terminal copy mode (or vim normal state).", o, |ed, _| {
+        let id = ed.current_buffer();
+        if !ed.meta(id).is_some_and(|m| m.major == "terminal") {
+            anyhow::bail!("Not in a terminal buffer");
+        }
+        match crate::packages::vim::state_of(ed, id) {
+            Some(crate::packages::vim::State::Insert) => {
+                ed.call("vim-normal-state");
+                Ok(())
+            }
+            Some(_) => {
+                ed.call("vim-insert-state");
+                Ok(())
+            }
+            None => {
+                let in_copy = with_terminal(ed, |t, _| t.copy_mode)?;
+                if in_copy {
+                    with_terminal(ed, |t, ed| t.exit_copy_mode(&ed.ctx))
+                } else {
+                    with_terminal(ed, |t, _| t.enter_copy_mode())
+                }
+            }
+        }
+    });
     ed.define_command("terminal-copy", "Copy the copy-mode selection.", o, |ed, _| {
         let t = with_terminal(ed, |t, _| t.selection().map(|(a, b)| (t.text_range(a, b), a, b)))?;
         if let Some((t, a, b)) = t {

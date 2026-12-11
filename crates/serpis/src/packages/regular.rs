@@ -47,4 +47,9 @@ pub fn install(ed: &mut Editor) {
     }
     // Chat: Escape aborts a running agent, otherwise cancels.
     ed.bind("chat", "ESC", "chat-abort-or-quit", o);
+    // Terminals own ESC and Ctrl keys that TUIs (nvim, Claude Code, agy, shells) rely on;
+    // Cmd/M-x bindings remain available for editor commands.
+    for k in ["ESC", "C-p", "C-n", "C-o", "C-s", "C-q", "C-\\", "C-|"] {
+        ed.bind("terminal", k, "send-key-to-buffer", o);
+    }
 }
