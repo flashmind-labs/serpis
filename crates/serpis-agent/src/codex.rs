@@ -463,7 +463,12 @@ impl Process {
             ),
             "item/tool/requestUserInput" => (
                 "AskUserQuestion",
-                json!({"questions":params["questions"]}),
+                json!({"questions": params["questions"].as_array().into_iter().flatten().map(|q| {
+                    let mut q = q.clone();
+                    let choices = q["options"].as_array().is_some_and(|o| !o.is_empty());
+                    q["other"] = json!(!choices || q["isOther"].as_bool() == Some(true));
+                    q
+                }).collect::<Vec<_>>()}),
                 None,
             ),
             _ => {

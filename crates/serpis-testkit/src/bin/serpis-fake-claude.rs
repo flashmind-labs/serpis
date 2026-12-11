@@ -343,7 +343,7 @@ fn main() {
             // A plan to approve (ExitPlanMode): approved, it goes on in the mode it is given;
             // refused, it says what it heard.
             let id = format!("t{n}");
-            let input = json!({"plan": "# Plan\n1. Create hello.txt\n2. Write hi in it"});
+            let input = json!({"plan": "# Plan\n\nTouches **one file**, `hello.txt`.\n\n1. Create hello.txt\n2. Write hi in it\n\n```sh\necho hi > hello.txt\n```"});
             start(&format!("m{n}a"));
             call(0, &id, "ExitPlanMode", &input);
             stop("tool_use");

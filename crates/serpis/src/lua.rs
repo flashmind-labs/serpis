@@ -1393,6 +1393,13 @@ pub(crate) fn api(lua: &Lua) -> mlua::Result<Table> {
         let v = ed(|e| e.with_buffer_as::<crate::buffers::chat::ChatBuffer, _>(id, |c, ed| c.whiteboard_json(ed)))?.ok_or_else(|| mlua::Error::runtime("the chat is busy"))?;
         lua_of(lua, &v)
     })?)?;
+    // serpis.chat.answering(buf?): the agent's questions being answered in the composer, or nil:
+    // {question = n (shown, from 1), count, picks = {option numbers}, text = typed answer, questions}.
+    chat.set("answering", lua.create_function(move |lua, id: Option<u64>| {
+        let id = chat_id(id)?;
+        let v = ed(|e| e.with_buffer_as::<crate::buffers::chat::ChatBuffer, _>(id, |c, _| c.answering_json()))?.ok_or_else(|| mlua::Error::runtime("the chat is busy"))?;
+        lua_of(lua, &v)
+    })?)?;
     // serpis.chat.append(buf?, type, data): add a custom entry to the chat's session (pi's
     // `custom` entries); it is restored when the session is resumed.
     chat.set("append", lua.create_function(move |lua, (id, kind, data): (Option<u64>, String, LuaValue)| {

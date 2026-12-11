@@ -12,7 +12,7 @@ local function when(ready, go, tries)
   serpis.defer(200, go)
 end
 local function has(text) return (serpis.chat.transcript() or ""):find(text, 1, true) ~= nil end
-local function asking() return d.composer()["allow"] ~= nil end
+local function asking() return d.composer()["allow"] ~= nil or d.composer()["answer-next"] ~= nil end
 local function idle_with(text) return function() return has(text) and not serpis.chat.running() and not asking() end end
 local function click(name)
   local r = d.composer()[name]
@@ -149,42 +149,34 @@ local steps = {
     end
   end,
   function(go)
-    -- Its questions wait on their card; C-c C-y asks them one by one in the minibuffer.
-    T.check("the questions show on their card", has("Color · Which color?") and has("· Red — warm") and has("Sizes · Which sizes?  (any of)"), true)
-    T.check("which says how to answer", has("Answer it? C-c C-y answer"), true)
+    -- Its questions are answered in the composer: the question, its options to click or pick
+    -- with M-1…M-9, and the prompt for your own words.
+    local a = serpis.chat.answering()
+    T.check("the form shows the first question", a and a.question == 1 and a.count == 2, true)
+    T.check("with its options", d.composer()["answer-1"] ~= nil and d.composer()["answer-2"] ~= nil, true)
+    T.check("its card points there instead of repeating them", has("Answer it in the composer") and not has("· Red — warm"), true)
     T.check("no always for questions", d.composer()["always"], nil)
-    T.press("C-c C-y")
-    when(function() return (d.minibuffer() or ""):find("Which color?", 1, true) ~= nil end, go)
+    T.check("no bar above the composer", d.composer()["ask"], nil)
+    click("answer-2")
+    when(function() return (serpis.chat.answering() or {}).question == 2 end, go)
     return false
   end,
   function(go)
-    T.check("the first question is asked", (d.minibuffer() or ""):find("(1/2) Color · Which color?", 1, true) ~= nil, true)
-    d.text("Blue")
-    serpis.defer(200, function()
-      T.press("RET")
-      when(function() return (d.minibuffer() or ""):find("Which sizes?", 1, true) ~= nil end, go)
+    -- Clicking an option of one choice answers it; the next is one of several.
+    T.check("a click answers and goes on", serpis.chat.answering().question, 2)
+    T.check("its three options show", d.composer()["answer-3"] ~= nil, true)
+    T.check("and Back", d.composer()["answer-back"] ~= nil, true)
+    T.press("M-1")
+    serpis.defer(150, function()
+      T.press("M-3")
+      when(function() return #((serpis.chat.answering() or {}).picks or {}) == 2 end, go)
     end)
     return false
   end,
   function(go)
-    -- Multiple choice: picks until Done.
-    d.text("S")
-    serpis.defer(200, function()
-      T.press("RET")
-      when(function() return (d.minibuffer() or ""):find("[S]", 1, true) ~= nil end, function()
-        d.text("L")
-        serpis.defer(200, function()
-          T.press("RET")
-          when(function() return (d.minibuffer() or ""):find("[S, L]", 1, true) ~= nil end, function()
-            d.text("Done")
-            serpis.defer(200, function()
-              T.press("RET")
-              when(idle_with("You chose Blue in S, L."), go)
-            end)
-          end)
-        end)
-      end)
-    end)
+    T.check("M-1 and M-3 pick both", table.concat(serpis.chat.answering().picks, ","), "1,3")
+    T.press("RET")
+    when(idle_with("You chose Blue in S, L."), go)
     return false
   end,
   function(go)
@@ -193,22 +185,21 @@ local steps = {
     return ask("another question", go)
   end,
   function(go)
-    -- An answer of your own: words that match no option.
-    T.press("C-c C-y")
-    when(function() return (d.minibuffer() or ""):find("Which color?", 1, true) ~= nil end, function()
-      d.text("Green please")
-      serpis.defer(200, function()
-        T.press("RET")
-        when(function() return (d.minibuffer() or ""):find("Which sizes?", 1, true) ~= nil end, function()
-          d.text("M")
-          serpis.defer(200, function()
-            T.press("RET")
-            when(function() return (d.minibuffer() or ""):find("[M]", 1, true) ~= nil end, function()
-              d.text("Done")
-              serpis.defer(200, function()
-                T.press("RET")
-                when(idle_with("You chose Green please in M."), go)
-              end)
+    -- An answer of your own: typed in the prompt; Back keeps it.
+    d.text("Green please")
+    serpis.defer(200, function()
+      T.press("RET")
+      when(function() return (serpis.chat.answering() or {}).question == 2 end, function()
+        T.check("typing moves on to the next question with an empty prompt", serpis.chat.answering().text, "")
+        T.press("M-p")
+        when(function() return (serpis.chat.answering() or {}).question == 1 end, function()
+          T.check("Back shows what was typed", serpis.chat.answering().text, "Green please")
+          T.press("RET")
+          when(function() return (serpis.chat.answering() or {}).question == 2 end, function()
+            T.press("M-2")
+            serpis.defer(200, function()
+              click("answer-next")
+              when(idle_with("You chose Green please in M."), go)
             end)
           end)
         end)
@@ -373,7 +364,8 @@ local steps = {
     end
   end,
   function(go)
-    T.check("the plan shows on its card", has("1. Create hello.txt"), true)
+    T.check("the plan shows on its card", has("Create hello.txt"), true)
+    T.check("as Markdown", has("**one file**"), false)
     T.check("which asks to approve it", has("Approve this plan?"), true)
     T.check("the bar offers accepting edits", d.composer()["always"] ~= nil, true)
     -- Keep planning: say what should change.

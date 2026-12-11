@@ -11,6 +11,7 @@ pub mod app;
 pub mod buffer;
 pub mod buffers;
 pub use serpis_chat::cache_watch;
+pub mod chat_answer;
 pub mod chat_api;
 pub mod chat_challenge;
 pub mod chat_review;
@@ -242,6 +243,7 @@ pub fn bootstrap(ed: &mut Editor) {
     commands::install(ed);
     log_view::install(ed);
     diff::install(ed);
+    chat_answer::install(ed);
     chat_review::install(ed);
     chat_challenge::install(ed);
     chat_whiteboard::install(ed);

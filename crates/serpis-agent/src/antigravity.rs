@@ -722,7 +722,7 @@ impl Process {
                 .collect();
             (
                 "AskUserQuestion".to_string(),
-                json!({"questions": [{"id": id, "header": "Question", "question": question, "options": choices, "multiSelect": false}]}),
+                json!({"questions": [{"id": id, "header": "Question", "question": question, "options": choices, "multiSelect": false, "other": false}]}),
                 None,
             )
         } else {

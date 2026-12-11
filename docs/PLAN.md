@@ -296,8 +296,8 @@ Next:
   {mode}`, sent back as a `setMode`: approve, accepting edits, or any mode; keep planning with
   what should change), on the desktop and the phone.
 - *Done*: AskUserQuestion answered by the person (proto `Decision::Answers`, sent back as
-  `updatedInput.answers`): its card lists the questions, `chat-answer-questions` asks them in
-  the minibuffer (options, your own words, picks until Done), the phone has a form, and
+  `updatedInput.answers`): a form above the composer asks them one at a
+  time (options to click or `M-1`…`M-9`, your own words in the prompt), the phone has a form, and
   `tool-ask` handlers can answer `{answers = ...}`. With prompts not asked it is still told to
   ask in plain text.
 - The phone's own lines for Claude Code's tools (todo list, subagents); it shows mapped tools

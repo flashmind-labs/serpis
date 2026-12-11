@@ -133,6 +133,9 @@ pub struct ChatBuffer {
     /// A Whiteboard Defense being set up in the composer (its text is the optional focus), and
     /// what was typed there before.
     whiteboard_form: Option<(crate::chat_whiteboard::Form, String)>,
+    /// The agent's questions being answered in the composer (its text is the shown question's
+    /// own answer), and what was typed there before.
+    answering: Option<(crate::chat_answer::Form, String)>,
     /// The Whiteboard Defense state as of the last rebuild (what the composer draws).
     wb: crate::chat_whiteboard::State,
     /// Where runs seen in this window start, moved past each defense that fired
@@ -193,6 +196,9 @@ pub struct ChallengeForm {
 }
 
 const PREVIEW_LINES: usize = 10;
+/// The answer form's options: padding above and below each, and where its text starts.
+const ANSWER_ROW_PAD: f32 = 6.0;
+const ANSWER_TEXT_X: f32 = 44.0;
 /// How much of a command with no description a closed card's one line shows.
 const COMPACT_COMMAND_CHARS: usize = 100;
 
@@ -247,6 +253,7 @@ impl ChatBuffer {
             review_open: false,
             challenge_form: None,
             whiteboard_form: None,
+            answering: None,
             wb: Default::default(),
             whiteboard_hook_from: None,
             report_copied: None,
@@ -493,6 +500,122 @@ impl ChatBuffer {
         true
     }
 
+    /// The answer form follows the questions waiting: opened for new ones, closed once they
+    /// are answered (here or elsewhere), the composer getting back what it had.
+    fn sync_answering(&mut self) {
+        let waiting = self.entries.iter().flat_map(Entry::walk).find_map(|e| match e {
+            Entry::Tool { id, name, args, ask: Some(_), .. } if name == "AskUserQuestion" => Some((id, args)),
+            _ => None,
+        });
+        match (waiting, &self.answering) {
+            (Some((id, _)), Some((f, _))) if f.tool == *id => {}
+            (Some((id, args)), _) => {
+                let form = crate::chat_answer::Form::new(id.clone(), args);
+                if form.questions.is_empty() {
+                    return;
+                }
+                let stash = match self.answering.take() {
+                    Some((_, stash)) => stash,
+                    None => self.prompt.text(),
+                };
+                self.prompt.set_text("");
+                self.answering = Some((form, stash));
+                self.focus = Focus::Prompt;
+                self.dirty = true;
+            }
+            (None, Some(_)) => self.close_answering(),
+            (None, None) => {}
+        }
+    }
+
+    fn close_answering(&mut self) {
+        let Some((_, stash)) = self.answering.take() else { return };
+        self.prompt.set_text(&stash);
+        self.prompt.move_to_end();
+        self.dirty = true;
+    }
+
+    /// Pick option `i` of the question shown: one of one choice answers it, one of several
+    /// toggles.
+    pub fn answer_pick(&mut self, ed: &mut Editor, i: u32) {
+        self.sync_answering();
+        let Some((f, _)) = &mut self.answering else {
+            ed.message("No question is waiting for an answer");
+            return;
+        };
+        let q = f.question();
+        if i as usize >= crate::chat_answer::options(q).len() {
+            ed.message(format!("It has no option {}", i + 1));
+            return;
+        }
+        let at = f.at as usize;
+        if crate::chat_answer::multi(q) {
+            f.picks[at] ^= 1 << i;
+            self.dirty = true;
+            return;
+        }
+        f.picks[at] = 1 << i;
+        self.prompt.set_text("");
+        self.answer_next(ed);
+    }
+
+    /// Answer the question shown with what is picked or typed, and go on; the last one sends
+    /// them all.
+    pub fn answer_next(&mut self, ed: &mut Editor) {
+        self.sync_answering();
+        let Some((f, _)) = &mut self.answering else {
+            ed.message("No question is waiting for an answer");
+            return;
+        };
+        let typed = self.prompt.text();
+        if f.answer(f.at as usize, &typed).is_none() {
+            let q = f.question();
+            ed.message(if crate::chat_answer::other(q) { "Pick an option or type your answer" } else { "Pick one of its options" });
+            return;
+        }
+        f.typed[f.at as usize] = typed;
+        if !f.last() {
+            f.at += 1;
+            let next = f.typed[f.at as usize].clone();
+            self.prompt.set_text(&next);
+            self.prompt.move_to_end();
+            self.dirty = true;
+            return;
+        }
+        let answers = (0..f.questions.len()).map(|at| (f.questions[at]["question"].as_str().unwrap_or("").to_string(), f.answer(at, &f.typed[at]).unwrap_or_default())).collect();
+        self.close_answering();
+        self.answer(serpis_proto::Decision::Answers { answers });
+    }
+
+    /// The questions being answered, as scripts see them (`serpis.chat.answering()`).
+    pub fn answering_json(&mut self) -> Value {
+        self.sync_answering();
+        let Some((f, _)) = &self.answering else { return Value::Null };
+        let picks = f.picks[f.at as usize];
+        serde_json::json!({
+            "question": f.at + 1,
+            "count": f.questions.len(),
+            "picks": (0..32u32).filter(|i| picks & (1 << i) != 0).map(|i| i + 1).collect::<Vec<_>>(),
+            "text": self.prompt.text(),
+            "questions": f.questions,
+        })
+    }
+
+    /// Back to the previous question.
+    pub fn answer_previous(&mut self) {
+        self.sync_answering();
+        let Some((f, _)) = &mut self.answering else { return };
+        if f.at == 0 {
+            return;
+        }
+        f.typed[f.at as usize] = self.prompt.text();
+        f.at -= 1;
+        let prev = f.typed[f.at as usize].clone();
+        self.prompt.set_text(&prev);
+        self.prompt.move_to_end();
+        self.dirty = true;
+    }
+
     pub fn set_model(&mut self, m: Model) {
         self.set_model_spec(&format!("{}/{}", m.provider, m.id));
     }
@@ -531,6 +654,11 @@ impl ChatBuffer {
 
     /// Send the prompt: start a run, or steer the running one.
     pub fn send(&mut self, ed: &mut Editor, follow_up: bool) {
+        self.sync_answering();
+        if self.answering.is_some() {
+            self.answer_next(ed);
+            return;
+        }
         // Writing a comment: sending saves it to the review.
         if self.commenting.is_some() {
             self.save_comment(ed);
@@ -999,7 +1127,7 @@ impl ChatBuffer {
                         _ => None,
                     };
                     let side = Side { task: task.as_deref(), steps, output_lines, shell_steps, shell_steps_shown, tool_compact, tool_spinner, cache_miss };
-                    for l in tool_lines(name, args, partial.as_deref(), result.as_ref(), ask.as_ref(), side, v.expanded, v.started, elapsed_ms.map(Duration::from_millis), t, gap) {
+                    for l in tool_lines(name, args, partial.as_deref(), result.as_ref(), ask.as_ref(), side, v.expanded, v.started, elapsed_ms.map(Duration::from_millis), t, gap, (&m, self.text_w)) {
                         push(&mut out, &mut owner, l, Some(ei));
                     }
                 }
@@ -2580,6 +2708,7 @@ fn tool_lines(
     elapsed: Option<Duration>,
     t: &crate::theme::Theme,
     gap: f32,
+    (m, avail): (&Measure, f32),
 ) -> Vec<StyledLine> {
     let k = t.ui_scale();
     let working = side.task.is_some_and(|t| t.running());
@@ -2768,17 +2897,16 @@ fn tool_lines(
                 body.push((StyledLine::new(format!("{mark} {}", text.unwrap_or("")), face), None));
             }
         } else if name == "ExitPlanMode" {
-            // Its plan is Markdown: headings stand out, the rest reads as prose.
-            for l in arg(args, "plan").lines() {
-                let heading = l.trim_start().strip_prefix('#').map(|h| h.trim_start_matches('#').trim());
-                body.push(match heading {
-                    Some(h) => (StyledLine::new(h, Face::Bold), None),
-                    None => (StyledLine::new(l, Face::AssistantText), None),
-                });
+            // Its plan is Markdown, drawn as a reply's is.
+            for mut l in markdown_lines(arg(args, "plan"), t, m, avail - 24.0 * k, None) {
+                l.block = None;
+                l.pad_top += std::mem::take(&mut l.gap_above);
+                body.push((l, None));
             }
         } else if name == "AskUserQuestion" {
-            // Claude Code's questions, with their options; then what was answered.
-            for q in args.get("questions").and_then(Value::as_array).into_iter().flatten() {
+            // The agent's questions, with their options; then what was answered. While they
+            // wait, the composer's form shows them.
+            for q in args.get("questions").and_then(Value::as_array).into_iter().flatten().filter(|_| ask.is_none()) {
                 let header = q["header"].as_str().filter(|h| !h.is_empty()).map(|h| format!("{h} · ")).unwrap_or_default();
                 let multi = if q["multiSelect"].as_bool() == Some(true) { "  (any of)" } else { "" };
                 body.push((StyledLine::new(format!("{header}{}{multi}", q["question"].as_str().unwrap_or("")), Face::Bold), None));
@@ -2836,7 +2964,7 @@ fn tool_lines(
 
     if let Some(a) = ask {
         if name == "AskUserQuestion" {
-            body.push((StyledLine::new("Answer it? C-c C-y answer · C-c C-d skip", Face::Warning), None));
+            body.push((StyledLine::new("Answer it in the composer below", Face::Warning), None));
         } else if name == "ExitPlanMode" {
             body.push((StyledLine::new("Approve this plan? C-c C-y yes · C-c C-a yes, accepting edits · C-c C-d keep planning", Face::Warning), None));
         } else {
@@ -3057,7 +3185,13 @@ enum ReviewAct {
     WhiteboardChange,
     WhiteboardEnd,
     WhiteboardCancelActive,
+    AnswerPick(u32),
+    AnswerNext,
+    AnswerBack,
+    AnswerSkip,
 }
+
+const ANSWER_OPTION_KEYS: [&str; 9] = ["answer-1", "answer-2", "answer-3", "answer-4", "answer-5", "answer-6", "answer-7", "answer-8", "answer-9"];
 
 /// What a report's header was asked: challenge it (again), defend it (Whiteboard Defense),
 /// open its fresh examiner chat, show the challenger's chat, stop it.
@@ -4423,6 +4557,118 @@ impl ChatBuffer {
 
     /// The composer's header while a Whiteboard Defense is set up: mode (Defense / Socratic),
     /// question count, examiner (In this chat / Fresh agent + model), Cancel and Defend.
+    /// The question being answered and its options, laid out `w` wide: the question, then each
+    /// option's label and description.
+    fn answer_galleys(&self, painter: &egui::Painter, w: f32, theme: &crate::theme::Theme, k: f32) -> Option<(std::sync::Arc<egui::Galley>, Vec<std::sync::Arc<egui::Galley>>)> {
+        let (f, _) = self.answering.as_ref()?;
+        let q = f.question();
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = w;
+        job.append(q["question"].as_str().unwrap_or(""), 0.0, egui::TextFormat::simple(theme.prop(), theme.fg));
+        let question = painter.layout_job(job);
+        let small = egui::FontId::proportional(theme.font_size - 1.0);
+        let options = crate::chat_answer::options(q)
+            .iter()
+            .map(|o| {
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = (w - ANSWER_TEXT_X * k - 10.0 * k).max(40.0);
+                job.append(o["label"].as_str().unwrap_or(""), 0.0, egui::TextFormat::simple(small.clone(), theme.fg));
+                if let Some(d) = o["description"].as_str().filter(|d| !d.is_empty()) {
+                    job.append(d, 10.0 * k, egui::TextFormat::simple(small.clone(), theme.fg_dim));
+                }
+                painter.layout_job(job)
+            })
+            .collect();
+        Some((question, options))
+    }
+
+    /// The composer's header while questions are answered: its height.
+    fn answer_h(&self, painter: &egui::Painter, w: f32, theme: &crate::theme::Theme, k: f32) -> f32 {
+        let Some((question, options)) = self.answer_galleys(painter, w, theme, k) else { return 0.0 };
+        let rows: f32 = options.iter().map(|g| g.size().y + ANSWER_ROW_PAD * 2.0 * k + 4.0 * k).sum();
+        (8.0 + 24.0 + 8.0 + 10.0 + 8.0) * k + question.size().y + rows
+    }
+
+    /// The question being answered, with its options to click (M-1…M-9), and Skip, Back and
+    /// Next (Submit on the last).
+    fn draw_answer_form(&self, ui: &mut egui::Ui, painter: &egui::Painter, area: Rect, theme: &crate::theme::Theme, k: f32, rects: &mut Vec<(&'static str, Rect)>) -> Option<ReviewAct> {
+        let (f, _) = self.answering.as_ref()?;
+        let (question, options) = self.answer_galleys(painter, area.width(), theme, k)?;
+        let q = f.question();
+        let multi = crate::chat_answer::multi(q);
+        let picks = f.picks[f.at as usize];
+        let small = egui::FontId::proportional(theme.font_size - 2.0);
+        let mut act = None;
+        let w = |label: &str| crate::chrome::text_width(painter, label, small.clone()) + 20.0 * k;
+        let cy = area.top() + 11.0 * k;
+        let mut right = area.right();
+        let mut button = |ui: &mut egui::Ui, label: &str, tip: &str, main: bool, key: &'static str, a: ReviewAct, rects: &mut Vec<(&'static str, Rect)>| {
+            let r = Rect::from_min_max(egui::pos2(right - w(label), cy - 11.0 * k), egui::pos2(right, cy + 11.0 * k));
+            right = r.left() - 6.0 * k;
+            let resp = ui.interact(r, ui.scope_id().with(("answer-form", key)), egui::Sense::click()).on_hover_text(tip);
+            rects.push((key, r));
+            let (bg, fg) = if main { (if resp.hovered() { theme.accent.gamma_multiply(1.15) } else { theme.accent }, crate::chrome::on(theme.accent, theme)) } else { (if resp.hovered() { crate::chrome::hover_bg(theme) } else { theme.chip() }, theme.fg) };
+            painter.rect_filled(r, 6.0 * k, bg);
+            painter.text(r.center(), egui::Align2::CENTER_CENTER, label, small.clone(), fg);
+            if resp.clicked() {
+                act = Some(a);
+            }
+        };
+        let (next, next_tip) = if f.last() { ("Submit", "Send the answers (RET)") } else { ("Next", "Answer this one and go on (RET)") };
+        button(ui, next, next_tip, true, "answer-next", ReviewAct::AnswerNext, rects);
+        if f.at > 0 {
+            button(ui, "Back", "The previous question (M-p)", false, "answer-back", ReviewAct::AnswerBack, rects);
+        }
+        button(ui, "Skip", "Don't answer: it goes on without (C-c C-d)", false, "deny", ReviewAct::AnswerSkip, rects);
+        let n = f.questions.len();
+        let count = if n > 1 { format!("Question {} of {n}", f.at + 1) } else { "Question".to_string() };
+        let kw = crate::chrome::text(painter, egui::pos2(area.left(), cy), &count, small.clone(), theme.accent, 160.0 * k);
+        let header = q["header"].as_str().filter(|h| !h.is_empty()).map(|h| format!("· {h}")).unwrap_or_default();
+        let kind = if multi { "  ·  any of these" } else { "" };
+        crate::chrome::text(painter, egui::pos2(area.left() + kw + 8.0 * k, cy), &format!("{header}{kind}"), small.clone(), theme.fg_dim, (right - area.left() - kw - 16.0 * k).max(0.0));
+        let mut y = area.top() + 30.0 * k;
+        painter.galley(egui::pos2(area.left(), y), question.clone(), theme.fg);
+        y += question.size().y + 8.0 * k;
+        for (i, g) in options.iter().enumerate() {
+            let h = g.size().y + ANSWER_ROW_PAD * 2.0 * k;
+            let r = Rect::from_min_size(egui::pos2(area.left(), y), egui::vec2(area.width(), h));
+            let picked = picks.checked_shr(i as u32).is_some_and(|p| p & 1 != 0);
+            let key = ANSWER_OPTION_KEYS.get(i).copied().unwrap_or("answer-more");
+            let resp = ui.interact(r, ui.scope_id().with(("answer-option", i)), egui::Sense::click());
+            rects.push((key, r));
+            let bg = if picked { crate::chrome::tint(theme.accent, 0.18) } else if resp.hovered() { crate::chrome::hover_bg(theme) } else { theme.bg_alt };
+            painter.rect_filled(r, 7.0 * k, bg);
+            if picked {
+                painter.rect_stroke(r, 7.0 * k, Stroke::new(1.0, crate::chrome::tint(theme.accent, 0.6)), egui::StrokeKind::Inside);
+            }
+            let ty = r.top() + ANSWER_ROW_PAD * k;
+            let first_row = g.rows.first().map_or(g.size().y, |row| row.size.y);
+            let mid = ty + first_row / 2.0;
+            if i < 9 {
+                painter.text(egui::pos2(r.left() + 10.0 * k, mid), egui::Align2::LEFT_CENTER, (i + 1).to_string(), small.clone(), theme.fg_faint);
+            }
+            let mark = match (multi, picked) {
+                (true, true) => "☑",
+                (true, false) => "☐",
+                (false, true) => "●",
+                (false, false) => "○",
+            };
+            painter.text(egui::pos2(r.left() + 26.0 * k, mid), egui::Align2::LEFT_CENTER, mark, small.clone(), if picked { theme.accent } else { theme.fg_dim });
+            painter.galley(egui::pos2(r.left() + ANSWER_TEXT_X * k, ty), g.clone(), theme.fg);
+            if resp.clicked() {
+                act = Some(ReviewAct::AnswerPick(i as u32));
+            }
+            y = r.bottom() + 4.0 * k;
+        }
+        let keys = match (options.len() > 1, crate::chat_answer::other(q)) {
+            (true, true) => format!("M-1…M-{} pick  ·  or type your own answer below  ·  RET {}", options.len().min(9), if f.last() { "submit" } else { "next" }),
+            (false, true) => format!("Type your answer below  ·  RET {}", if f.last() { "submit" } else { "next" }),
+            _ => format!("M-1…M-{} pick  ·  RET {}", options.len().min(9), if f.last() { "submit" } else { "next" }),
+        };
+        crate::chrome::text(painter, egui::pos2(area.left(), y + 6.0 * k), &keys, egui::FontId::proportional(theme.font_size - 3.0), theme.fg_faint, area.width());
+        act
+    }
+
     fn draw_whiteboard_form(&self, ui: &mut egui::Ui, painter: &egui::Painter, area: Rect, theme: &crate::theme::Theme, k: f32, rects: &mut Vec<(&'static str, Rect)>) -> Option<ReviewAct> {
         let (f, _) = self.whiteboard_form.as_ref()?;
         let small = egui::FontId::proportional(theme.font_size - 2.0);
@@ -4868,10 +5114,16 @@ impl Buffer for ChatBuffer {
         // changes, checkpoint nudge, PoC).
         let wb = self.wb.clone();
         // Above the text: setup form, comment being written, active defense bar, or waiting review.
-        let review_h = self.review_header_h(k, wb.active.is_some());
+        self.sync_answering();
+        let review_h = if self.answering.is_some() {
+            let painter = ui.painter();
+            self.answer_h(painter, col_w - 24.0 * k, &theme, k).min(rect.height() * 0.6)
+        } else {
+            self.review_header_h(k, wb.active.is_some())
+        };
         let card = Rect::from_min_max(egui::pos2(left, rect.bottom() - 14.0 * k - text_h - toolbar_h - att_h - review_h), egui::pos2(left + col_w, rect.bottom() - 14.0 * k));
         // A tool call waiting for the person: a bar above the composer to answer it.
-        let waiting = self.waiting();
+        let waiting = self.waiting().filter(|w| w.1 != "AskUserQuestion" || self.answering.is_none());
         // Else stopped at a usage limit: a bar that says until when, and what happens then.
         let held = if waiting.is_none() { self.held_at_limit() } else { None };
         // Else actionable `## Changes wanted` from a finished Whiteboard Defense.
@@ -5046,7 +5298,10 @@ impl Buffer for ChatBuffer {
             format!("Runs in a new worktree of this checkout, its uncommitted work copied in  ·  {runs}  ·  {removed}")
         };
         let header_area = Rect::from_min_max(egui::pos2(card.left() + 12.0 * k, card.top() + att_h + 8.0 * k), egui::pos2(card.right() - 12.0 * k, card.top() + att_h + review_h));
-        let review_act = if self.challenge_form.is_some() {
+        let review_act = if self.answering.is_some() {
+            let clipped = painter.with_clip_rect(header_area.expand(2.0));
+            self.draw_answer_form(ui, &clipped, header_area, &theme, k, &mut header_rects)
+        } else if self.challenge_form.is_some() {
             self.draw_challenge_form(ui, &painter, header_area, &theme, k, &mut header_rects, &facts)
         } else if self.whiteboard_form.is_some() {
             self.draw_whiteboard_form(ui, &painter, header_area, &theme, k, &mut header_rects)
@@ -5059,9 +5314,12 @@ impl Buffer for ChatBuffer {
         } else {
             None
         };
+        hits.extend(header_rects.iter().filter(|(key, _)| key.starts_with("answer-") || *key == "deny").copied());
         for (key, r) in header_rects {
             ed.debug_rects.insert(
                 match key {
+                    "deny" => "answer-skip",
+                    k if k.starts_with("answer-") => k,
                     "c-submit" => "challenge-submit",
                     "c-cancel" => "challenge-cancel",
                     "c-model" => "challenge-model",
@@ -5125,12 +5383,19 @@ impl Buffer for ChatBuffer {
             Some(ReviewAct::WhiteboardChange) => self.whiteboard_change(ed, ""),
             Some(ReviewAct::WhiteboardEnd) => self.whiteboard_end(ed),
             Some(ReviewAct::WhiteboardCancelActive) => self.whiteboard_cancel_active(ed),
+            Some(ReviewAct::AnswerPick(i)) => self.answer_pick(ed, i),
+            Some(ReviewAct::AnswerNext) => self.answer_next(ed),
+            Some(ReviewAct::AnswerBack) => self.answer_previous(),
+            Some(ReviewAct::AnswerSkip) => {
+                self.close_answering();
+                self.answer(serpis_proto::Decision::Deny { message: None });
+            }
             None => {}
         }
         if review_act.is_some() {
             self.focus = Focus::Prompt;
         }
-        let review_h = self.review_header_h(k, wb.active.is_some()).min(review_h);
+        let review_h = if self.answering.is_some() { review_h } else { self.review_header_h(k, wb.active.is_some()).min(review_h) };
         let text_rect = Rect::from_min_max(egui::pos2(card.left(), card.top() + att_h + review_h), egui::pos2(card.right(), card.bottom() - toolbar_h));
         let src = crate::text::PlainLines { lines: &self.prompt.doc.lines, face: Face::UserText };
         let empty = self.prompt.doc.is_empty();
@@ -5145,7 +5410,9 @@ impl Buffer for ChatBuffer {
             self.focus = Focus::Prompt;
         }
         if empty {
-            let hint = if self.challenge_form.is_some() {
+            let hint = if let Some((f, _)) = &self.answering {
+                if crate::chat_answer::other(f.question()) { "Or type your own answer…" } else { "Pick one of the options above" }
+            } else if self.challenge_form.is_some() {
                 "Also tell the challenger (optional)…"
             } else if self.whiteboard_form.is_some() {
                 "Focus on something specific (optional, e.g. concurrency, auth, failure modes)…"
@@ -5642,8 +5909,9 @@ impl Buffer for ChatBuffer {
             if let Some(m) = ed.meta_mut(me) {
                 let challenging = self.challenge_form.is_some();
                 let whiteboarding = self.whiteboard_form.is_some();
+                let answering = self.answering.is_some();
                 let zoomed = self.zoomed.is_some();
-                for (mode, on) in [("chat-image", zoomed), ("chat-selection", selecting), ("chat-commenting", commenting), ("chat-challenging", challenging), ("chat-whiteboarding", whiteboarding)] {
+                for (mode, on) in [("chat-image", zoomed), ("chat-selection", selecting), ("chat-commenting", commenting), ("chat-challenging", challenging), ("chat-whiteboarding", whiteboarding), ("chat-answering", answering)] {
                     let has = m.minor_modes.iter().any(|x| x == mode);
                     if on && !has {
                         m.minor_modes.insert(0, mode.to_string());

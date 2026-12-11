@@ -753,10 +753,11 @@ answers, from any window. `before-tool-call` handlers can block it first, and `t
 can answer for you (return `"allow"`, `"always"`, `"deny"` or `{deny = "why"}`);
 `claude-code-permission-prompts` = `allow` or `deny` answers every prompt the same way.
 
-Its multiple-choice questions (AskUserQuestion) wait on their card too, listing each question's
-options. `C-c C-y` (or Answer) asks them one by one in the minibuffer: pick an option, or type
-an answer of your own; a question that takes several takes picks until Done. `C-c C-d` (Skip)
-lets it go on without. On the phone they are a form. Scripts answer with
+Its multiple-choice questions (AskUserQuestion, and Codex's and Antigravity's the same way) are
+answered in a form above the composer, one at a time: click an option or pick it with `M-1`…`M-9`
+(one of a single choice goes on to the next question), or type an answer of your own in the
+prompt; `RET` (Next, then Submit) goes on, `M-p` (Back) goes back, and `C-c C-d` (Skip) lets it
+go on without. `serpis.chat.answering()` says where the form is. On the phone they are a form. Scripts answer with
 `chat-answer-questions` given `{["Which color?"] = "Blue"}`, or from a `tool-ask` handler
 returning `{answers = {...}}`. When prompts aren't asked (`allow`, `deny`), it is told to ask in
 its reply instead.
