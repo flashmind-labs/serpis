@@ -112,7 +112,7 @@ local steps = {
   function()
     T.check("a reference in your message is a link too", kind(), "text")
     T.check("to its line", (serpis.buffer.cursor()), 12)
-    sh("rm -r '" .. tmp .. "'")
+    sh("rm -rf '" .. tmp .. "'")
     T.finish()
     return 100000
   end,

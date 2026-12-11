@@ -1516,9 +1516,13 @@ impl Editor {
         crate::remote::tick(self);
         crate::terminals::tick(self);
         crate::chat_challenge::tick(self);
-        if let Some((_, _, t)) = &self.echo {
-            if t.elapsed() > Duration::from_secs(8) && self.minibuffer.is_none() {
-                self.echo = None;
+        if let Some((_, _, t)) = &self.echo
+            && self.minibuffer.is_none()
+        {
+            let keep = Duration::from_secs(8);
+            match keep.checked_sub(t.elapsed()) {
+                Some(left) => self.ctx.request_repaint_after(left),
+                None => self.echo = None,
             }
         }
     }

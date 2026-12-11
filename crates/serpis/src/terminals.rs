@@ -269,16 +269,26 @@ pub fn tick(ed: &mut Editor) {
     let mut machines: Vec<String> = linked(ed).into_iter().map(|(_, m, _)| m).collect();
     machines.sort();
     machines.dedup();
+    let mut next_poll: Option<Duration> = None;
     for m in machines {
         // A machine that can't be reached is tried again now and then, not every second.
         let pause = if crate::remote::is_up(ed, &m) { every } else { Duration::from_secs(10) };
         let p = ed.remote.terminals.machines.entry(m.clone()).or_default();
-        if p.waiting || p.asked.is_some_and(|t| t.elapsed() < pause) {
+        if p.waiting {
             continue;
+        }
+        if let Some(t) = p.asked {
+            let elapsed = t.elapsed();
+            if elapsed < pause {
+                let left = pause - elapsed;
+                next_poll = Some(next_poll.map_or(left, |cur| cur.min(left)));
+                continue;
+            }
         }
         let p = ed.remote.terminals.machines.get_mut(&m).unwrap();
         p.waiting = true;
         p.asked = Some(Instant::now());
+        next_poll = Some(next_poll.map_or(pause, |cur| cur.min(pause)));
         let m2 = m.clone();
         crate::remote::request(ed, &m, Request::Terminals, move |ed, r| {
             let p = ed.remote.terminals.machines.entry(m2).or_default();
@@ -287,6 +297,9 @@ pub fn tick(ed: &mut Editor) {
                 p.terminals = terminals;
             }
         });
+    }
+    if let Some(wait) = next_poll {
+        ed.ctx.request_repaint_after(wait);
     }
 }
 

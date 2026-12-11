@@ -171,8 +171,13 @@ pub fn poll_reload(ed: &mut Editor) {
     if !ed.var("config-auto-reload").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         return;
     }
-    if ed.plugins.last_scan.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
-        return;
+    let every = Duration::from_secs(1);
+    if let Some(t) = ed.plugins.last_scan {
+        let elapsed = t.elapsed();
+        if elapsed < every {
+            ed.ctx.request_repaint_after(every - elapsed);
+            return;
+        }
     }
     let mut mgr = std::mem::take(&mut ed.plugins);
     mgr.last_scan = Some(Instant::now());
@@ -216,4 +221,5 @@ pub fn poll_reload(ed: &mut Editor) {
         }
     }
     ed.plugins = mgr;
+    ed.ctx.request_repaint_after(every);
 }

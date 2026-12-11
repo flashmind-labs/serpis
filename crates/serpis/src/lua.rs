@@ -1879,7 +1879,12 @@ pub(crate) fn api(lua: &Lua) -> mlua::Result<Table> {
     })?)?;
     debug.set("minibuffer_input", lua.create_function(|_, ()| ed(|e| e.minibuffer.as_ref().map(|m| m.input.text())))?)?;
     debug.set("dragging", lua.create_function(|_, ()| ed(|e| e.drag.is_some()))?)?;
-    debug.set("quit", lua.create_function(|_, ()| ed(|e| e.quit_requested = true))?)?;
+    debug.set("quit", lua.create_function(|_, ()| {
+        ed(|e| {
+            e.quit_requested = true;
+            e.ctx.request_repaint();
+        })
+    })?)?;
     debug.set("messages", lua.create_function(|_, ()| ed(|e| e.messages.clone()))?)?;
     s.set("debug", debug)?;
     Ok(s)
@@ -1915,13 +1920,15 @@ fn parse_hex(s: &str) -> Option<egui::Color32> {
     Some(egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
-fn watch(dir: &std::path::Path) -> (Option<notify::RecommendedWatcher>, mpsc::Receiver<()>) {
+fn watch(dir: &std::path::Path, ctx: egui::Context) -> (Option<notify::RecommendedWatcher>, mpsc::Receiver<()>) {
     use notify::Watcher;
     let (tx, rx) = mpsc::channel();
     let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res {
             if ev.paths.iter().any(|p| p.extension().is_some_and(|e| e == "lua")) && !matches!(ev.kind, notify::EventKind::Access(_)) {
-                let _ = tx.send(());
+                if tx.send(()).is_ok() {
+                    ctx.request_repaint();
+                }
             }
         }
     })
@@ -2018,6 +2025,7 @@ pub use serpis_chat::config::extensions;
 /// default), nothing watches the config: it reloads on reload-config only.
 pub fn poll_reload(ed: &mut Editor) {
     let on = ed.var("config-auto-reload").and_then(Value::as_bool).unwrap_or(false);
+    let ctx = ed.ctx.clone();
     let Some(rt) = ed.lua.as_mut() else { return };
     if !on {
         if rt._watcher.is_some() {
@@ -2028,7 +2036,7 @@ pub fn poll_reload(ed: &mut Editor) {
         return;
     }
     if rt._watcher.is_none() {
-        let (w, rx) = watch(&crate::config_dir());
+        let (w, rx) = watch(&crate::config_dir(), ctx);
         rt._watcher = w;
         rt.rx = rx;
     }

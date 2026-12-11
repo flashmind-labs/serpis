@@ -121,10 +121,20 @@ steps({
   -- frame (on macOS a /home path goes to the automounter, at ~15 ms a lookup).
   function(go)
     local before, frames = d.project_lookups(), d.frames()
-    serpis.defer(1000, function()
-      T.check("drawing it looks nothing up on this disk", d.frames() - frames > 10 and d.project_lookups() - before <= 1, true)
-      go()
-    end)
+    local n = 0
+    local function pump()
+      n = n + 1
+      d.mouse_move(20 + (n % 2), 20)
+      if n < 15 then
+        serpis.defer(50, pump)
+      else
+        serpis.defer(150, function()
+          T.check("drawing it looks nothing up on this disk", d.frames() - frames > 10 and d.project_lookups() - before <= 1, true)
+          go()
+        end)
+      end
+    end
+    pump()
     return false
   end,
   -- Typed and sent like any chat; the tools run on the box.

@@ -2807,8 +2807,15 @@ impl Buffer for TerminalBuffer {
         {
             l.info = crate::terminals::info(ed, &l.machine, &name);
         }
-        if self.fg_checked.is_none_or(|t| t.elapsed() > Duration::from_millis(400)) {
+        let fg_interval = Duration::from_millis(400);
+        if self.fg_checked.is_none_or(|t| t.elapsed() >= fg_interval) {
             self.sample_foreground(ed);
+        }
+        // Keep sampling while a foreground program is running (to notice silent exit) or right
+        // after input (to notice silent commands like `sleep` starting); stay silent when idle.
+        if !self.exited && (self.fg.is_some() || self.last_input.get().is_some_and(|t| t.elapsed() < Duration::from_secs(2))) {
+            let left = self.fg_checked.map_or(fg_interval, |t| fg_interval.saturating_sub(t.elapsed())).max(Duration::from_millis(50));
+            ed.ctx.request_repaint_after(left);
         }
         self.poll_insert_move(ed);
     }

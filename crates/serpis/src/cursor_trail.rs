@@ -22,6 +22,8 @@ const IDLE_MAX_STEP: f32 = 1.0 / 60.0;
 const FRAME_MAX_STEP: f32 = 0.05;
 /// Stop animating once every corner is within half a point of its target corner.
 const SETTLE_THRESHOLD_PT: f32 = 0.5;
+/// Cap animation wakeups to ~120 Hz so occluded/background windows never busy-spin at 0 ms.
+const ANIM_REPAINT_INTERVAL: Duration = Duration::from_millis(8);
 
 /// Active cursor reported by whichever view drew the focused cursor this frame.
 #[derive(Clone, Copy, Debug)]
@@ -375,7 +377,7 @@ impl State {
         let color = base_color.gamma_multiply(alpha);
 
         let repaint_after = if self.needs_render {
-            Some(Duration::ZERO)
+            Some(ANIM_REPAINT_INTERVAL)
         } else {
             pending_dwell
         };
@@ -435,7 +437,7 @@ fn advance_corners(corners: &mut [Pos2; 4], target: Rect, target_corners: [Pos2;
         } else {
             decay_slow + (decay_fast - decay_slow) * (dot[i] - min_dot) / span
         };
-        let step = 1.0 - (-10.0 * dt / decay.max(1e-4)).exp2();
+        let step = (1.0 - (-10.0 * dt as f64 / (decay as f64).max(1e-4)).exp2()) as f32;
         corners[i] += d[i] * step;
     }
 }

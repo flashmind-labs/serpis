@@ -422,10 +422,43 @@ pub fn plain(s: &str) -> String {
 // Following them
 // ---------------------------------------------------------------------------------------------
 
+/// Schedule the next `tick` when any challenge run still needs periodic polling (active,
+/// errored, proving a finding, or waiting on its worktree TTL).
+fn schedule_next(ed: &Editor) {
+    if ed.challenges.runs.is_empty() {
+        return;
+    }
+    let every = Duration::from_secs(1);
+    let since_check = ed.challenges.checked.map_or(every, |t| t.elapsed());
+    let next_poll = every.saturating_sub(since_check).max(Duration::from_millis(100));
+    if ed.challenges.runs.iter().any(|r| r.ended.is_none() || r.error.is_some() || r.proving.is_some()) {
+        ed.ctx.request_repaint_after(next_poll);
+        return;
+    }
+    let ttl = ttl(ed);
+    if ttl == 0 {
+        return;
+    }
+    let now_s = now();
+    let mut soonest: Option<Duration> = None;
+    for r in &ed.challenges.runs {
+        if r.keep {
+            continue;
+        }
+        let Some(ended) = r.ended else { continue };
+        let due_in = Duration::from_secs((ended + ttl).saturating_sub(now_s)).max(next_poll);
+        soonest = Some(soonest.map_or(due_in, |cur| cur.min(due_in)));
+    }
+    if let Some(wait) = soonest {
+        ed.ctx.request_repaint_after(wait);
+    }
+}
+
 /// Once a second: a challenger that finished has its findings placed; a worktree whose time is
 /// up is removed.
 pub fn tick(ed: &mut Editor) {
     if ed.challenges.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        schedule_next(ed);
         return;
     }
     ed.challenges.checked = Some(Instant::now());
@@ -550,6 +583,7 @@ pub fn tick(ed: &mut Editor) {
     if changed {
         save(ed);
     }
+    schedule_next(ed);
 }
 
 /// Run `i` is over: its findings placed (from the challenger's report), or why it has none.
