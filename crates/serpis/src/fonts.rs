@@ -31,6 +31,20 @@ const DEFAULT_SANS: &[&str] = &[
     "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 ];
+/// Monochrome symbol fonts tried after `font-fallbacks` and before egui's bundled fonts and the
+/// OS emoji fallback, so TUI spinners and dingbats (`✢ ✳ ∗ ✻ ✽ ⏺ ⎿ ⠋…`) render as
+/// foreground-colored glyphs instead of tofu boxes or color emoji squares.
+const DEFAULT_SYMBOL_FALLBACKS: &[&str] = &[
+    "/System/Library/Fonts/Menlo.ttc",
+    "/System/Library/Fonts/Apple Symbols.ttf",
+    "/System/Library/Fonts/Supplemental/STIXTwoMath.otf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+];
 
 struct System {
     collection: Collection,
@@ -69,6 +83,18 @@ fn from_family(name: &str) -> Option<egui::FontData> {
 
 fn from_file(path: &Path) -> Option<egui::FontData> {
     std::fs::read(path).ok().map(egui::FontData::from_owned)
+}
+
+/// Platform symbol fallback fonts, loaded once from disk and reused across zooms/reloads.
+fn symbol_fallbacks() -> &'static [(String, Arc<egui::FontData>)] {
+    static FALLBACKS: OnceLock<Vec<(String, Arc<egui::FontData>)>> = OnceLock::new();
+    FALLBACKS.get_or_init(|| {
+        DEFAULT_SYMBOL_FALLBACKS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| from_file(Path::new(p)).map(|d| (format!("serpis-symbol-{i}"), Arc::new(d))))
+            .collect()
+    })
 }
 
 /// Resolve a `font-*` value: a file path, else a family name.
@@ -183,6 +209,14 @@ pub fn apply(ed: &mut Editor) {
         }
         at += 1;
     }
+    for (key, data) in symbol_fallbacks() {
+        defs.font_data.insert(key.clone(), Arc::clone(data));
+        for family in [egui::FontFamily::Monospace, egui::FontFamily::Proportional] {
+            let list = defs.families.entry(family).or_default();
+            list.insert(at.min(list.len()), key.clone());
+        }
+        at += 1;
+    }
     ed.ctx.set_fonts(defs);
     ed.theme.tracking = match ed.var("font-tracking") {
         Some(Value::Number(n)) => vec![(0.0, n.as_f64().unwrap_or(0.0) as f32)],
@@ -273,4 +307,42 @@ fn choose(ed: &mut Editor, var: &str, name: &str) {
     ed.set_var(var, json!(name));
     ed.persist_state(var, json!(name));
     ed.message(format!("{var}: {name}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tui_spinner_and_symbol_glyphs_resolve_monochrome() {
+        if symbol_fallbacks().is_empty() {
+            return;
+        }
+        let mut defs = egui::FontDefinitions::default();
+        if let Some(mono) = DEFAULT_MONO.iter().map(Path::new).find_map(from_file) {
+            defs.font_data.insert("serpis-mono".into(), Arc::new(mono));
+            defs.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "serpis-mono".into());
+        }
+        let mut at = 1;
+        for (key, data) in symbol_fallbacks() {
+            defs.font_data.insert(key.clone(), Arc::clone(data));
+            let list = defs.families.entry(egui::FontFamily::Monospace).or_default();
+            list.insert(at.min(list.len()), key.clone());
+            at += 1;
+        }
+        let mut fonts = egui::epaint::Fonts::new(egui::epaint::text::TextOptions::default(), defs);
+        let mut view = fonts.with_pixels_per_point(2.0);
+        let font = egui::FontId::monospace(13.5);
+        let notdef = view.layout_no_wrap("\u{FFFD}".into(), font.clone(), egui::Color32::WHITE);
+        let notdef_uv = notdef.rows[0].glyphs[0].uv_rect;
+
+        // Claude Code spinner & UI symbols plus Braille spinners used by agy/CLIs.
+        for ch in ['·', '✢', '✳', '∗', '✻', '✽', '✶', '✴', '✦', '✧', '⏺', '❯', '⎿', '✔', '✘', '⚠', '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] {
+            let g = view.layout_no_wrap(ch.to_string(), font.clone(), egui::Color32::WHITE);
+            let gl = &g.rows[0].glyphs[0];
+            assert!(!gl.is_color, "{ch} (U+{:04X}) should render monochrome, not color emoji", ch as u32);
+            assert!(gl.uv_rect.size.x > 0.0 && gl.uv_rect.size.y > 0.0, "{ch} (U+{:04X}) has empty glyph", ch as u32);
+            assert_ne!(gl.uv_rect, notdef_uv, "{ch} (U+{:04X}) resolved to tofu", ch as u32);
+        }
+    }
 }
