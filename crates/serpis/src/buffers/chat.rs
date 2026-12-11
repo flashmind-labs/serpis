@@ -5438,6 +5438,10 @@ impl Buffer for ChatBuffer {
                 let cell = Rect::from_min_size(egui::pos2(x, baseline - gl.font_ascent), egui::vec2(w.max(2.0), gl.font_height));
                 painter.rect_filled(cell, 1.5, theme.cursor.gamma_multiply(0.85));
                 crate::text::redraw_char(&painter.with_clip_rect(cell), gl.chr, format, top_left.x + gl.pos.x, baseline, theme.bg);
+                let clipped = cell.intersect(painter.clip_rect());
+                if clipped.is_positive() {
+                    crate::cursor_trail::report(clipped, cell.size(), theme.cursor, ui.scope_id().with(&self.prompt.view as *const _ as usize));
+                }
             }
         }
 

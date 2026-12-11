@@ -29,6 +29,7 @@ pub mod launch;
 pub mod chrome;
 pub mod clipboard;
 pub mod commands;
+pub mod cursor_trail;
 pub mod diagram;
 pub mod diff;
 pub mod editor;
@@ -260,6 +261,7 @@ pub fn bootstrap(ed: &mut Editor) {
     wm::install(ed);
     workspace::install(ed);
     mouse::install(ed);
+    cursor_trail::install(ed);
     sidebar::install(ed);
     session_ui::install(ed);
     pins::install(ed);

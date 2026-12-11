@@ -34,6 +34,7 @@ pub fn draw(ui: &mut egui::Ui, ed: &mut Editor) {
     let echo_h = (ECHO_H * ed.theme.ui_scale()).round();
     let mut body = Rect::from_min_max(full.min + Vec2::splat(GAP), egui::pos2(full.right() - GAP, full.bottom() - echo_h - GAP));
     ed.drop_targets.clear();
+    crate::cursor_trail::begin_frame();
     if ed.var_bool("sidebar-visible") {
         // Set in points at the default font size; it grows with the text like the rest of the chrome.
         let w = ed.var("sidebar-width").and_then(Value::as_f64).unwrap_or(270.0) as f32 * ed.theme.ui_scale();
@@ -76,6 +77,7 @@ pub fn draw(ui: &mut egui::Ui, ed: &mut Editor) {
         p.rect_filled(o.rect, 3.0, o.color);
         p.text(o.rect.center(), Align2::CENTER_CENTER, &o.label, FontId::monospace(ed.theme.mono_size - 1.0), Color32::BLACK);
     }
+    crate::cursor_trail::draw(ui, ed, full);
 }
 
 /// Work in progress (`Editor::busy`): a small card per item, centered above the echo area, with a

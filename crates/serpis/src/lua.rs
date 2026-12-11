@@ -1704,6 +1704,18 @@ pub(crate) fn api(lua: &Lua) -> mlua::Result<Table> {
     // Where the chat's composer controls are: {model = {x, y, w, h}, thinking = ..., send = ...}.
     // The notifications sent (to the desktop or not: notify-backend), oldest first.
     debug.set("notifications", lua.create_function(|lua, ()| lua_of(lua, &crate::notify::sent()))?)?;
+    // Active cursor trail state: {active, opacity, target = {x,y,w,h}, corners = {{x,y},...}} or nil.
+    debug.set("cursor_trail", lua.create_function(|lua, ()| {
+        let v = crate::cursor_trail::debug_state().map(|s| {
+            json!({
+                "active": s.active,
+                "opacity": s.opacity,
+                "target": {"x": s.target.min.x, "y": s.target.min.y, "w": s.target.width(), "h": s.target.height()},
+                "corners": s.corners.iter().map(|p| json!({"x": p.x, "y": p.y})).collect::<Vec<_>>(),
+            })
+        }).unwrap_or(Value::Null);
+        lua_of(lua, &v)
+    })?)?;
     // Whether the window has the keyboard (the system's focus), as notify-when reads it.
     debug.set("focused", lua.create_function(|_, ()| ed(|e| e.ctx.input(|i| i.viewport().focused.unwrap_or(true))))?)?;
     debug.set("composer", lua.create_function(|lua, id: Option<u64>| {

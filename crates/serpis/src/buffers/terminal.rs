@@ -2667,6 +2667,11 @@ impl TerminalBuffer {
         self.images.paint(&self.term, libghostty_vt::kitty::graphics::Layer::AboveText, &painter, &image_grid);
 
         let cursor_char = |p: Pos| self.char_at(p).filter(|c| !c.is_whitespace() && *c != '\n');
+        let drawn_cursor_rect = |r: Rect, shape: CursorShape| match shape {
+            CursorShape::Bar => Rect::from_min_size(r.min, egui::vec2(2.0, r.height())),
+            CursorShape::Underline => Rect::from_min_max(egui::pos2(r.min.x, r.max.y - 2.0), r.max),
+            CursorShape::Block | CursorShape::Hollow => r,
+        };
         // Terminal cursor (hidden in copy mode).
         if !self.copy_mode
             && let Some((cx, cy, program)) = self.cached_frame.cursor
@@ -2680,6 +2685,12 @@ impl TerminalBuffer {
             };
             let p = Pos::new(top + cy as usize, cx as usize);
             paint_cursor(&painter, r, shape, color, cursor_char(self.to_text(p)), &font, default_bg);
+            if focused {
+                let clipped = drawn_cursor_rect(r, shape).intersect(painter.clip_rect());
+                if clipped.is_positive() {
+                    crate::cursor_trail::report(clipped, cell, color, ui.scope_id());
+                }
+            }
         }
 
         // Copy-mode cursor.
@@ -2692,6 +2703,12 @@ impl TerminalBuffer {
                 );
                 let shape = if focused { vim_shape.unwrap_or(CursorShape::Block) } else { CursorShape::Hollow };
                 paint_cursor(&painter, r, shape, theme.cursor, cursor_char(self.cursor), &font, default_bg);
+                if focused {
+                    let clipped = drawn_cursor_rect(r, shape).intersect(painter.clip_rect());
+                    if clipped.is_positive() {
+                        crate::cursor_trail::report(clipped, cell, theme.cursor, ui.scope_id());
+                    }
+                }
             }
             painter.text(rect.right_top() + egui::vec2(-10.0, 6.0), egui::Align2::RIGHT_TOP, "COPY", FontId::monospace(10.0), theme.yellow);
         }

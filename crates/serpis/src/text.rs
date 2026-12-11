@@ -1445,9 +1445,10 @@ impl DocView {
             if let Some(r) = self.screen_rect(self.cursor) {
                 let r = self.glyph_band(&painter, self.cursor).map_or(r, |(top, h)| Rect::from_min_size(egui::pos2(r.left(), top), egui::vec2(r.width(), h)));
                 let color = if opts.focused { theme.cursor } else { theme.fg_faint };
-                match (opts.cursor, opts.focused) {
+                let drawn = match (opts.cursor, opts.focused) {
                     (_, false) | (CursorShape::Hollow, _) => {
                         painter.rect_stroke(r, 1.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+                        r
                     }
                     (CursorShape::Block, true) => match self.cursor_cell(&painter, self.cursor) {
                         // The characters under the block are drawn again over it, in the
@@ -1459,16 +1460,28 @@ impl DocView {
                             for (x, c, format) in under {
                                 redraw_char(&over, c, format, x, baseline, theme.bg);
                             }
+                            cell
                         }
                         None => {
                             painter.rect_filled(r, 1.0, color.gamma_multiply(0.85));
+                            r
                         }
                     },
                     (CursorShape::Bar, true) => {
-                        painter.rect_filled(Rect::from_min_size(r.min, egui::vec2(2.0, r.height())), 0.0, color);
+                        let bar = Rect::from_min_size(r.min, egui::vec2(2.0, r.height()));
+                        painter.rect_filled(bar, 0.0, color);
+                        bar
                     }
                     (CursorShape::Underline, true) => {
-                        painter.rect_filled(Rect::from_min_max(egui::pos2(r.left(), r.bottom() - 2.0), r.max), 0.0, color);
+                        let ul = Rect::from_min_max(egui::pos2(r.left(), r.bottom() - 2.0), r.max);
+                        painter.rect_filled(ul, 0.0, color);
+                        ul
+                    }
+                };
+                if opts.focused {
+                    let clipped = drawn.intersect(painter.clip_rect());
+                    if clipped.is_positive() {
+                        crate::cursor_trail::report(clipped, r.size(), color, ui.scope_id().with(self as *const Self as usize));
                     }
                 }
             }
