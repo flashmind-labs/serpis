@@ -758,6 +758,8 @@ pub struct DocView {
     last_click: Option<(f64, Pos2)>,
     /// Where keyboard scrolling is heading; `scroll_y` follows on a spring.
     scroll_target: Option<f32>,
+    /// Where the block cursor was last drawn (tests read it).
+    pub block: Option<Rect>,
     /// The spring's velocity (points per second). Kept when the target moves again, so a held
     /// key glides at a steady speed instead of surging on every repeat.
     scroll_vel: f32,
@@ -776,6 +778,49 @@ pub fn set_scroll_time(v: f32) {
 
 fn scroll_time() -> f32 {
     f32::from_bits(SCROLL_TIME.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Rows kept between the cursor and the view's top or bottom edge (vim's `scrolloff`). Set from
+/// the `scroll-margin` setting.
+static SCROLL_MARGIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(10);
+
+pub fn set_scroll_margin(rows: u32) {
+    SCROLL_MARGIN.store(rows, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the block cursor is one width over proportional text (an "n" of its font), rather
+/// than its character's. Set from the `cursor-block-fixed-width` setting.
+static BLOCK_FIXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_block_fixed(on: bool) {
+    BLOCK_FIXED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The block cursor's span over a character at `x`, `advance` wide, in `format`: in a
+/// proportional font with `cursor-block-fixed-width`, an "n" wide, centered on it.
+pub fn block_span(painter: &egui::Painter, format: &egui::TextFormat, x: f32, advance: f32) -> (f32, f32) {
+    if !BLOCK_FIXED.load(std::sync::atomic::Ordering::Relaxed) || format.font_id.family != egui::FontFamily::Proportional {
+        return (x, advance);
+    }
+    let mut job = LayoutJob::default();
+    job.append("n", 0.0, format.clone());
+    let w = painter.layout_job(job).size().x;
+    (x + (advance - w) / 2.0, w)
+}
+
+/// `c` drawn again in `format` with its glyph's baseline at (`x`, `baseline`), in `color` and
+/// without its background or lines: a character over a block cursor.
+pub fn redraw_char(painter: &egui::Painter, c: char, mut format: egui::TextFormat, x: f32, baseline: f32, color: Color32) {
+    format.color = color;
+    format.background = Color32::TRANSPARENT;
+    format.underline = Stroke::NONE;
+    format.strikethrough = Stroke::NONE;
+    let mut job = LayoutJob::default();
+    job.append(&c.to_string(), 0.0, format);
+    let g = painter.layout_job(job);
+    if let Some((row_pos, glyph_pos)) = g.rows.first().and_then(|r| r.glyphs.first().map(|gl| (r.pos, gl.pos))) {
+        painter.galley(egui::pos2(x - row_pos.x - glyph_pos.x, baseline - row_pos.y - glyph_pos.y), g, color);
+    }
 }
 
 /// One step of a critically damped spring from `pos` (velocity `vel`) toward `target`: smooth
@@ -813,6 +858,7 @@ impl Default for DocView {
             last_click: None,
             scroll_target: None,
             scroll_vel: 0.0,
+            block: None,
         }
     }
 }
@@ -885,7 +931,7 @@ impl DocView {
     /// and the character with the format it was laid out in. A line's end gets half a space of
     /// the font before it; an empty line, nothing.
     fn glyph_band(&self, painter: &egui::Painter, p: Pos) -> Option<(f32, f32)> {
-        if let Some((cell, _, _)) = self.cursor_cell(p) {
+        if let Some((cell, _, _)) = self.cursor_cell(painter, p) {
             return Some((cell.top(), cell.height()));
         }
         let pl = self.placed.iter().find(|pl| pl.line == p.line)?;
@@ -897,8 +943,17 @@ impl DocView {
         Some((pl.origin.y + row.pos.y + gl.pos.y - gl.font_ascent, gl.font_height))
     }
 
-    fn cursor_cell(&self, p: Pos) -> Option<(Rect, f32, Option<(String, egui::TextFormat)>)> {
+    /// What the block cursor covers at `p`, by the line laid out last frame: the cell (see
+    /// [`block_span`]; its font's height tall, on its baseline), the baseline's screen y, and the
+    /// characters under it (their screen x and format), drawn again over it. A line's end gets
+    /// half a space of the font; an empty line, nothing.
+    fn cursor_cell(&self, painter: &egui::Painter, p: Pos) -> Option<(Rect, f32, Vec<(f32, char, egui::TextFormat)>)> {
         let pl = self.placed.iter().find(|pl| pl.line == p.line)?;
+        let job = &pl.galley.job;
+        let format_at = |col: usize| {
+            let byte = job.text.char_indices().nth(col).map(|(b, _)| b)?;
+            job.sections.iter().find(|s| s.byte_range.contains(&egui::epaint::text::ByteIndex(byte))).map(|s| s.format.clone())
+        };
         let rows = &pl.galley.rows;
         let mut start = 0;
         for (ri, row) in rows.iter().enumerate() {
@@ -906,17 +961,21 @@ impl DocView {
             if p.col < start + n || ri + 1 == rows.len() {
                 let at = row.glyphs.get(p.col - start.min(p.col));
                 let g = at.or(row.glyphs.last())?;
-                let (x, w) = if at.is_some() { (g.pos.x, g.advance_width) } else { (g.pos.x + g.advance_width, g.font_height * 0.45) };
                 let top_left = pl.origin + row.pos.to_vec2();
                 let baseline = top_left.y + g.pos.y;
-                let cell = Rect::from_min_size(egui::pos2(top_left.x + x, baseline - g.font_ascent), egui::vec2(w.max(2.0), g.font_height));
-                // The character and its section's format (font, weight, italics).
-                let glyph = at.and_then(|g| {
-                    let byte = pl.galley.job.text.char_indices().nth(p.col).map(|(b, _)| b)?;
-                    let section = pl.galley.job.sections.iter().find(|s| s.byte_range.contains(&egui::epaint::text::ByteIndex(byte)))?;
-                    Some((g.chr.to_string(), section.format.clone()))
-                });
-                return Some((cell, baseline, glyph));
+                let (x, w) = match at.and_then(|g| Some((g, format_at(p.col)?))) {
+                    Some((g, format)) => block_span(painter, &format, top_left.x + g.pos.x, g.advance_width),
+                    None => (top_left.x + g.pos.x + if at.is_some() { 0.0 } else { g.advance_width }, if at.is_some() { g.advance_width } else { g.font_height * 0.45 }),
+                };
+                let cell = Rect::from_min_size(egui::pos2(x, baseline - g.font_ascent), egui::vec2(w.max(2.0), g.font_height));
+                let under = row
+                    .glyphs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| top_left.x + g.pos.x < cell.right() && top_left.x + g.pos.x + g.advance_width > cell.left() && !g.chr.is_whitespace())
+                    .filter_map(|(i, g)| Some((top_left.x + g.pos.x, g.chr, format_at(start + i)?)))
+                    .collect();
+                return Some((cell, baseline, under));
             }
             start += row.char_count_including_newline().0;
         }
@@ -1098,14 +1157,17 @@ impl DocView {
             let line_top: f32 = self.padding.y + self.heights[..c].iter().map(|h| h.1).sum::<f32>();
             // Keep the cursor's row in view, not its whole line: a wrapped paragraph can be taller
             // than the window. Rows come from last frame's layout when the line was on screen.
-            let (top, h) = match self.placed.iter().find(|pl| pl.line == c) {
+            // `row`: a row's share of its line's slot, spacing included (a margin row's height).
+            let slot = self.heights.get(c).map(|h| h.1).unwrap_or(16.0);
+            let (top, h, row) = match self.placed.iter().find(|pl| pl.line == c) {
                 Some(pl) => {
                     let r = pl.galley.pos_from_cursor(CCursor::new(self.cursor.col));
-                    (line_top + (pl.origin.y - pl.rect.top()) + r.min.y, r.height().max(1.0))
+                    (line_top + (pl.origin.y - pl.rect.top()) + r.min.y, r.height().max(1.0), slot / pl.galley.rows.len().max(1) as f32)
                 }
-                None => (line_top, self.heights.get(c).map(|h| h.1).unwrap_or(16.0).min(view_h / 2.0)),
+                None => (line_top, slot.min(view_h / 2.0), slot.min(view_h / 2.0)),
             };
-            let margin = (view_h * 0.1).min(40.0);
+            // At most half the view, so the cursor can still reach every row.
+            let margin = (SCROLL_MARGIN.load(std::sync::atomic::Ordering::Relaxed) as f32 * row).min(((view_h - h) / 2.0).max(0.0));
             // Successive moves aim from where the view is heading, not where it is now.
             let base = self.scroll_target.unwrap_or(self.scroll_y);
             let goal = if top < base + margin {
@@ -1119,6 +1181,7 @@ impl DocView {
                 let goal = goal.clamp(0.0, max_scroll);
                 if scroll_time() <= 0.0 {
                     self.scroll_y = goal;
+                    self.scroll_target = None;
                 } else {
                     // Long jumps (gg, G) skip most of the way, so they don't take long.
                     let far = view_h * 1.5;
@@ -1377,6 +1440,7 @@ impl DocView {
         }
 
         // Cursor.
+        self.block = None;
         if opts.show_cursor {
             if let Some(r) = self.screen_rect(self.cursor) {
                 let r = self.glyph_band(&painter, self.cursor).map_or(r, |(top, h)| Rect::from_min_size(egui::pos2(r.left(), top), egui::vec2(r.width(), h)));
@@ -1385,24 +1449,15 @@ impl DocView {
                     (_, false) | (CursorShape::Hollow, _) => {
                         painter.rect_stroke(r, 1.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
                     }
-                    (CursorShape::Block, true) => match self.cursor_cell(self.cursor) {
-                        // The block fits its character, which is drawn again over it as it was
-                        // laid out (same font, weight and baseline), in the background color.
-                        Some((cell, baseline, glyph)) => {
+                    (CursorShape::Block, true) => match self.cursor_cell(&painter, self.cursor) {
+                        // The characters under the block are drawn again over it, in the
+                        // background color, as they were laid out.
+                        Some((cell, baseline, under)) => {
                             painter.rect_filled(cell, 1.5, color.gamma_multiply(0.85));
-                            if let Some((c, mut format)) = glyph.filter(|(c, _)| !c.trim().is_empty()) {
-                                format.color = theme.bg;
-                                format.background = Color32::TRANSPARENT;
-                                format.underline = Stroke::NONE;
-                                format.strikethrough = Stroke::NONE;
-                                let mut job = egui::text::LayoutJob::default();
-                                job.append(&c, 0.0, format);
-                                let g = painter.layout_job(job);
-                                if let Some(first) = g.rows.first().and_then(|r| r.glyphs.first().map(|gl| (r.pos, gl.pos))) {
-                                    let (row_pos, glyph_pos) = first;
-                                    let origin = egui::pos2(cell.left() - row_pos.x - glyph_pos.x, baseline - row_pos.y - glyph_pos.y);
-                                    painter.galley(origin, g, theme.bg);
-                                }
+                            self.block = Some(cell);
+                            let over = painter.with_clip_rect(cell.intersect(painter.clip_rect()));
+                            for (x, c, format) in under {
+                                redraw_char(&over, c, format, x, baseline, theme.bg);
                             }
                         }
                         None => {

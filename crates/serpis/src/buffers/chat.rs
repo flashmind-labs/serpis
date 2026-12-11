@@ -5434,12 +5434,10 @@ impl Buffer for ChatBuffer {
             if let (true, Some((row_pos, gl))) = (block, first) {
                 let top_left = origin + row_pos.to_vec2();
                 let baseline = top_left.y + gl.pos.y;
-                let cell = Rect::from_min_size(egui::pos2(top_left.x + gl.pos.x, baseline - gl.font_ascent), egui::vec2(gl.advance_width.max(2.0), gl.font_height));
+                let (x, w) = crate::text::block_span(&painter, &format, top_left.x + gl.pos.x, gl.advance_width);
+                let cell = Rect::from_min_size(egui::pos2(x, baseline - gl.font_ascent), egui::vec2(w.max(2.0), gl.font_height));
                 painter.rect_filled(cell, 1.5, theme.cursor.gamma_multiply(0.85));
-                format.color = theme.bg;
-                let mut one = egui::text::LayoutJob::default();
-                one.append(&gl.chr.to_string(), 0.0, format);
-                painter.galley(origin, painter.layout_job(one), theme.bg);
+                crate::text::redraw_char(&painter.with_clip_rect(cell), gl.chr, format, top_left.x + gl.pos.x, baseline, theme.bg);
             }
         }
 

@@ -53,6 +53,29 @@ steps({
     local l = serpis.buffer.cursor()
     local first, last = serpis.buffer.visible()
     T.check("and settles with the cursor in view", l >= first and l <= last, true)
+    -- scroll-margin (10 by default, as vim's scrolloff): it scrolls before the cursor reaches
+    -- an edge, keeping 10 rows past it (visible counts a row touching the edge too).
+    T.check("10 rows stay below the cursor going down", last - l == 10 or last - l == 11, true)
+  end,
+  function(go)
+    serpis.var.set("scroll-animation-time", 0)
+    for _ = 1, 60 do T.press("k") end
+    serpis.defer(300, go)
+    return false
+  end,
+  function()
+    local l = serpis.buffer.cursor()
+    local first = serpis.buffer.visible()
+    T.check("and 10 above it going up", l - first == 10 or l - first == 11, true)
+    serpis.var.set("scroll-margin", 0)
+    for _ = 1, 40 do T.press("k") end
+    return 400
+  end,
+  function()
+    local l = serpis.buffer.cursor()
+    local first = serpis.buffer.visible()
+    T.check("scroll-margin 0 scrolls only at the edge", l - first <= 1, true)
+    serpis.var.set("scroll-margin", 10)
     -- A line taller than its view: a long prompt in a chat's composer (it scrolls past 40% of
     -- the window). Walking down its rows with gj keeps the cursor's row inside the composer.
     serpis.var.set("scroll-animation-time", 0)

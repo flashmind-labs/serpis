@@ -1831,6 +1831,7 @@ pub(crate) fn api(lua: &Lua) -> mlua::Result<Table> {
                     "col": p.col + 1,
                     "anchor": c.prompt.anchor().map(|a| json!({"line": a.line + 1, "col": a.col + 1})),
                     "focus": if c.focus == crate::buffers::chat::Focus::Prompt { "prompt" } else { "transcript" },
+                    "block": c.prompt.view.block.or(c.view.block).map(|r| json!({"x": r.min.x, "y": r.min.y, "w": r.width(), "h": r.height()})),
                 })
             })
         })?;

@@ -140,9 +140,14 @@ pub fn bootstrap(ed: &mut Editor) {
     ed.defvar("chat-show-thinking", json!(true), "Show the model's thinking in chats; when false only its header (\"Thought · 12 lines\") is shown. chat-toggle-thinking flips it.");
     ed.defvar("chat-show-usage", json!(true), "Show the session's usage in the chat's composer, like pi's footer: ↑input ↓output Rcache-read Wcache-write $cost context%/window.");
     ed.defvar("scroll-animation-time", json!(0.2), "Seconds views take to glide where keyboard motions scroll them (j/k past the edge, page keys). Holding a key glides at a steady speed; 0 jumps.");
+    ed.defvar("cursor-block-fixed-width", json!(true), "Over proportional text (chats' prose, your prompt), the block cursor (vim's normal state) is one width, an \"n\" of the font, centered on its character, instead of as wide as that character. Monospace text is one width either way.");
+    ed.defvar("scroll-margin", json!(10), "Rows kept between the cursor and the top or bottom of a chat or text view, as vim's scrolloff: moving the cursor nearer an edge scrolls (at most half the view). 0 scrolls only at the edge.");
     ed.add_hook("variable-changed", editor::BUILTIN, |ed, p| {
-        if p.get("name").and_then(Value::as_str) == Some("scroll-animation-time") {
-            text::set_scroll_time(ed.var("scroll-animation-time").and_then(Value::as_f64).unwrap_or(0.2) as f32);
+        match p.get("name").and_then(Value::as_str) {
+            Some("scroll-animation-time") => text::set_scroll_time(ed.var("scroll-animation-time").and_then(Value::as_f64).unwrap_or(0.2) as f32),
+            Some("cursor-block-fixed-width") => text::set_block_fixed(ed.var("cursor-block-fixed-width").and_then(Value::as_bool).unwrap_or(true)),
+            Some("scroll-margin") => text::set_scroll_margin(ed.var("scroll-margin").and_then(Value::as_u64).unwrap_or(10) as u32),
+            _ => {}
         }
         None
     });
