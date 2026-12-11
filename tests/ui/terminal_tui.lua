@@ -2,7 +2,7 @@
 -- 1. SGR mouse press/drag/release/right-click/wheel and Shift-bypass local selection.
 -- 2. Alt-screen mouse wheel (DEC 1007 + DECCKM) for pagers without mouse tracking.
 -- 3. Real `nvim --clean` mouse click positioning (when `nvim` is installed).
--- 4. Main-screen TUI (Kitty keyboard) ESC, C-g, C-h, C-x passthrough in vim scheme + s-K copy mode.
+-- 4. Main-screen TUI (Kitty keyboard) ESC, C-g, C-h, C-x passthrough in vim scheme + C-c C-t copy mode toggle.
 -- 5. `terminal-ctrl-c-prefix = false` single-press C-c and `regular` scheme ESC passthrough.
 local T = dofile(os.getenv("SERPIS_TEST_DIR") .. "/lib.lua")
 local d = serpis.debug
@@ -196,7 +196,7 @@ local steps = {
     end)
   end,
 
-  -- 4. Main-screen Kitty-keyboard TUI: ESC, C-g, C-h, C-x passthrough, s-K copy mode,
+  -- 4. Main-screen Kitty-keyboard TUI: ESC, C-g, C-h, C-x passthrough, C-c C-t copy mode toggle,
   --    terminal-ctrl-c-prefix = false, and regular scheme ESC passthrough.
   function(go)
     serpis.buffer.insert("python3 '" .. probe_path .. "' kitty\r")
@@ -214,13 +214,13 @@ local steps = {
             T.check("vim-insert:terminal passes C-g to TUI", has("ESC[103;5u") or has("CTRLG"), true)
             T.check("vim-insert:terminal passes C-h to TUI", has("ESC[104;5u") or has("CTRLH"), true)
             T.check("vim-insert:terminal passes C-x to TUI", has("ESC[120;5u") or has("CTRLX"), true)
-            -- s-K toggles copy mode (vim-normal) and back to vim-insert.
-            serpis.command.run("terminal-toggle-copy-mode")
-            serpis.defer(100, function()
-              T.check("terminal-toggle-copy-mode enters vim-normal", state(), "vim-normal")
-              serpis.command.run("terminal-toggle-copy-mode")
-              serpis.defer(100, function()
-                T.check("terminal-toggle-copy-mode returns to vim-insert", state(), "vim-insert")
+            -- C-c C-t toggles copy mode (vim-normal) and back to vim-insert.
+            T.press("C-c C-t")
+            serpis.defer(150, function()
+              T.check("C-c C-t enters vim-normal", state(), "vim-normal")
+              T.press("C-c C-t")
+              serpis.defer(150, function()
+                T.check("C-c C-t returns to vim-insert", state(), "vim-insert")
                 -- terminal-ctrl-c-prefix = false forwards a single C-c immediately.
                 serpis.var.set("terminal-ctrl-c-prefix", false)
                 serpis.defer(100, function()

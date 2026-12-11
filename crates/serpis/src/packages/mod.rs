@@ -84,7 +84,7 @@ pub fn install_base(ed: &mut Editor) {
     for (k, c) in [("g", "antigravity-usage-refresh"), ("q", "kill-current-buffer")] {
         ed.bind("antigravity-usage", k, c, o);
     }
-    for (k, c) in [("C-c C-c", "terminal-send-ctrl-c"), ("C-c C-k", "terminal-copy-mode"), ("C-c C-j", "terminal-exit-copy-mode"), ("C-c ESC", "terminal-send-escape")] {
+    for (k, c) in [("C-c C-c", "terminal-send-ctrl-c"), ("C-c C-t", "terminal-toggle-copy-mode"), ("C-c C-j", "terminal-exit-copy-mode"), ("C-c ESC", "terminal-send-escape")] {
         ed.bind("terminal", k, c, o);
     }
     // Super (Cmd) bindings never reach terminal programs, so they are safe everywhere.
@@ -129,9 +129,8 @@ pub fn install_base(ed: &mut Editor) {
             Ok(())
         });
     }
-    // The terminal gets Cmd-v as a paste, Cmd-c as copy-mode copy, and Cmd-Shift-K for copy mode.
+    // The terminal gets Cmd-v as a paste and Cmd-c as copy-mode copy.
     ed.bind("terminal", "s-c", "terminal-copy", o);
-    ed.bind("terminal", "s-K", "terminal-toggle-copy-mode", o);
     ed.define_command("set-keybinding-scheme", "Switch between the regular, emacs and vim schemes.", crate::editor::BUILTIN, |ed, a| {
         match a.str(0) {
             Some(s) => set_scheme(ed, s),

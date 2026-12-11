@@ -128,7 +128,7 @@ pub fn bootstrap(ed: &mut Editor) {
     ed.defvar("prefix-passthrough-modes", json!(["terminal"]), "Major modes whose prefix keys also belong to the program: an unbound continuation (C-c q) is sent to it, and a lone prefix after prefix-passthrough-timeout.");
     ed.defvar("prefix-passthrough-timeout", json!(0.0), "Seconds before a lone prefix key in a passthrough buffer is sent to the program (0: wait for the next key, like Emacs; C-c C-c sends C-c).");
     ed.defvar("terminal-escape", json!("auto"), "Where ESC goes in a terminal in vim insert state: \"auto\" (the program when it is full-screen, a coding agent, or an interactive TUI using mouse tracking or Kitty keyboard protocol; else vim normal state), \"terminal\" or \"serpis\". C-c C-z cycles it per terminal.");
-    ed.defvar("terminal-ctrl-c-prefix", json!(true), "Treat C-c as a prefix in terminals (C-c C-c sends C-c, C-c C-k enters copy mode, C-c ESC toggles vim state). Off: a single C-c goes straight to the terminal (use s-K to toggle copy mode).");
+    ed.defvar("terminal-ctrl-c-prefix", json!(true), "Treat C-c as a prefix in terminals (C-c C-c sends C-c, C-c C-t toggles copy mode, C-c ESC toggles vim state). Off: a single C-c goes straight to the terminal.");
     ed.defvar("terminal-clipboard-write", json!(true), "Allow terminal programs to copy to the system clipboard via OSC 52 / OSC 5522.");
     ed.defvar("terminal-scroll-multiplier", json!(1.0), "Mouse wheel and trackpad scroll speed multiplier in terminals.");
     ed.defvar("leader-key", json!("SPC"), "The key `<leader>` stands for in key bindings (vim normal state uses `<leader> b b`, ...). \"\" turns leader bindings off.");
