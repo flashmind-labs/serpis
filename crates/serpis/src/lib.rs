@@ -223,7 +223,7 @@ pub fn bootstrap(ed: &mut Editor) {
     ed.defvar("codex-sandbox", Value::Null, "Override Codex's sandbox for codex/* chats: \"read-only\", \"workspace-write\" or \"danger-full-access\". Unset inherits Codex's config.");
     ed.defvar("codex-args", json!([]), "More arguments for codex app-server, such as [\"-c\", \"web_search=live\"].");
     ed.defvar("codex-env", json!({}), "Extra environment variables for the codex app-server process of codex/* chats.");
-    ed.defvar("codex-skills", json!(true), "Offer serpis's skills to Codex beside the skills Codex finds itself. The list is added to the thread's developer instructions when it starts.");
+    ed.defvar("codex-skills", json!(true), "Offer serpis's skills to Codex beside the skills Codex finds itself (those it has already, in ~/.codex/skills or the project's .codex/skills, left out). The list is added to the thread's developer instructions when it starts.");
     ed.defvar("codex-skills-restart", json!(false), "Restart a Codex chat's app-server before its next turn when the offered Serpis skills changed. Its saved thread resumes in the new process.");
     ed.defvar("antigravity-path", Value::Null, "The agy CLI that chats on antigravity/* models run through. Unset: agy on PATH or its usual install locations. Each machine uses its own CLI and login.");
     ed.defvar("antigravity-permission-prompts", json!("ask"), "Who answers Antigravity permission requests that before-tool-call and tool-ask handlers let through: \"ask\", \"allow\" or \"deny\".");
@@ -231,7 +231,7 @@ pub fn bootstrap(ed: &mut Editor) {
     ed.defvar("antigravity-mode-cycle", json!(["default", "accept-edits", "auto", "plan"]), "The modes chat-cycle-permission-mode (S-TAB in an Antigravity chat) goes through, in order.");
     ed.defvar("antigravity-args", json!([]), "More arguments for agy acp.");
     ed.defvar("antigravity-env", json!({}), "Extra environment variables for the agy acp process of antigravity/* chats.");
-    ed.defvar("antigravity-skills", json!(true), "Offer serpis's skills to Antigravity beside the skills it finds itself.");
+    ed.defvar("antigravity-skills", json!(true), "Offer serpis's skills to Antigravity beside the skills it finds itself (those it has already, in ~/.gemini/config/skills, left out).");
     ed.defvar("antigravity-skills-restart", json!(false), "Restart an Antigravity chat's agy acp process before its next turn when the offered Serpis skills changed. Its saved session resumes in the new process.");
     ed.defvar("plugin-paths", json!([]), "Extra Rust plugin library paths.");
     ed.defvar("extensions-disabled", json!([]), "Lua extensions in <config>/extensions not to load, by name (\"max-money\" for max-money.lua).");

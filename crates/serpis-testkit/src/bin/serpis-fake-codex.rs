@@ -24,6 +24,8 @@ fn main() {
     let mut pending_command: Option<(Value, String, String)> = None;
     // (elicitation id, thread, turn, the call's arguments)
     let mut pending_mcp: Option<(Value, String, String, Value)> = None;
+    // The developer instructions its thread started with (serpis's skills).
+    let mut instructions = String::new();
     for line in stdin.lock().lines().map_while(Result::ok) {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -89,7 +91,10 @@ fn main() {
                 "dailyUsageBuckets":null,
                 "threadUsage":null
             }})),
-            Some("thread/start") => send(json!({"id":id,"result":{"thread":{"id":"thr-fake"}}})),
+            Some("thread/start") => {
+                instructions = message.pointer("/params/developerInstructions").and_then(Value::as_str).unwrap_or("").to_string();
+                send(json!({"id":id,"result":{"thread":{"id":"thr-fake"}}}))
+            }
             Some("thread/resume") => send(
                 json!({"id":id,"result":{"thread":{"id":message.pointer("/params/threadId").and_then(Value::as_str).unwrap_or("thr-fake")}}}),
             ),
@@ -124,6 +129,13 @@ fn main() {
                         json!({"id":ask,"method":"mcpServer/elicitation/request","params":{"serverName":"serpis","threadId":thread,"turnId":turn,"mode":"form","message":"Allow the serpis MCP server to run tool \"challenge_finding\"?","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"challenge_finding"}}}),
                     );
                     pending_mcp = Some((ask, thread, turn, arguments));
+                } else if text.contains("which skills") {
+                    // The skills it was offered, by name.
+                    let names: Vec<&str> = instructions.split("<name>").skip(1).filter_map(|r| r.split_once("</name>").map(|(n, _)| n)).collect();
+                    send(
+                        json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"turnId":turn,"itemId":"answer-1","delta":format!("skills: {}", names.join(", "))}}),
+                    );
+                    finish_turn(&thread, &turn, true);
                 } else if text.contains("run a command") {
                     send(
                         json!({"method":"item/started","params":{"threadId":thread,"turnId":turn,"startedAtMs":1,"item":{"type":"commandExecution","id":"cmd-1","command":"printf ok","cwd":"/tmp","commandActions":[],"status":"inProgress"}}}),

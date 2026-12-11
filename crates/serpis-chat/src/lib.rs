@@ -112,6 +112,11 @@ pub fn pi_setting(key: &str) -> Option<String> {
     v.get(key)?.as_str().map(str::to_string)
 }
 
+/// Codex's directory: `CODEX_HOME`, else `~/.codex`.
+fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()).map(PathBuf::from).unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".codex"))
+}
+
 /// `~/x` → the home folder's `x`.
 pub fn expand_home(p: &str) -> PathBuf {
     match p.strip_prefix("~/").or_else(|| (p == "~").then_some("")) {
@@ -757,19 +762,8 @@ impl Chat {
             let allowed = serpis_agent::challenge::NAMES.iter().map(|n| format!("mcp__{}__{n}", serpis_agent::challenge::MCP_SERVER)).collect::<Vec<_>>().join(",");
             args.extend(["--allowedTools".to_string(), allowed]);
         }
-        // serpis's skills (pi's), for it to load as its own: those it has already (its
-        // ~/.claude/skills) left out.
-        let skills = host.var_bool("claude-code-skills", true).then(|| {
-            let mut places = self.skill_places(host);
-            places.claude = false;
-            let theirs = serpis_agent::skills::claude_names(&places.home, &self.cwd);
-            let ours: Vec<_> = if host.var_bool("agent-skills", true) { serpis_agent::skills::discover(&places) } else { Vec::new() };
-            let ours: Vec<_> = ours.into_iter().filter(|s| !theirs.contains(&s.name)).collect();
-            let list = serpis_agent::skills::for_prompt(&ours, "Read");
-            // Each task ends with a report in the skill's shape (chat-report-skill).
-            let theirs = if host.var_bool("chat-report-skill", true) { theirs } else { Default::default() };
-            std::iter::once(list).chain(serpis_agent::skills::rules(&ours, &theirs, &whiteboard_nudge(host))).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
-        });
+        let home = dirs::home_dir().unwrap_or_default();
+        let skills = self.harness_skills(host, "claude-code-skills", "Read", &[home.join(".claude/skills"), self.cwd.join(".claude/skills")]);
         let launch = serpis_agent::claude_code::Launch {
             binary,
             cwd: self.cwd.clone(),
@@ -840,15 +834,18 @@ impl Chat {
         }
     }
 
-    fn harness_skills(&self, host: &dyn Host, skills_var: &str, tool_hint: &str) -> Option<String> {
+    /// serpis's skills (pi's) offered to a harness, for it to load as its own: those it reads
+    /// itself from `own` left out.
+    fn harness_skills(&self, host: &dyn Host, skills_var: &str, tool_hint: &str, own: &[PathBuf]) -> Option<String> {
         host.var_bool(skills_var, true).then(|| {
-            let skills = if host.var_bool("agent-skills", true) {
-                serpis_agent::skills::discover(&self.skill_places(host))
-            } else {
-                Vec::new()
-            };
-            let list = serpis_agent::skills::for_prompt(&skills, tool_hint);
-            std::iter::once(list).chain(serpis_agent::skills::rules(&skills, &Default::default(), &whiteboard_nudge(host))).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
+            let theirs = serpis_agent::skills::names_in(own);
+            let ours: Vec<_> = if host.var_bool("agent-skills", true) { serpis_agent::skills::discover(&self.skill_places(host)) } else { Vec::new() };
+            let ours: Vec<_> = ours.into_iter().filter(|s| !theirs.contains(&s.name)).collect();
+            let list = serpis_agent::skills::for_prompt(&ours, tool_hint);
+            // Each task ends with a report in the skill's shape (chat-report-skill), its own
+            // report skill too.
+            let theirs = if host.var_bool("chat-report-skill", true) { theirs } else { Default::default() };
+            std::iter::once(list).chain(serpis_agent::skills::rules(&ours, &theirs, &whiteboard_nudge(host))).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
         })
     }
 
@@ -875,7 +872,7 @@ impl Chat {
             binary,
             cwd: self.cwd.clone(),
             args,
-            instructions: self.harness_skills(host, "codex-skills", "shell"),
+            instructions: self.harness_skills(host, "codex-skills", "shell", &[codex_home().join("skills"), self.cwd.join(".codex/skills")]),
             instructions_restart: host.var_bool("codex-skills-restart", false),
             env: self.harness_env(host, Some("codex-env")),
         };
@@ -920,7 +917,7 @@ impl Chat {
             binary,
             cwd: self.cwd.clone(),
             args: Self::harness_args(host, "antigravity-args"),
-            instructions: self.harness_skills(host, "antigravity-skills", "shell"),
+            instructions: self.harness_skills(host, "antigravity-skills", "shell", &[dirs::home_dir().unwrap_or_default().join(".gemini/config/skills")]),
             instructions_restart: host.var_bool("antigravity-skills-restart", false),
             env: self.harness_env(host, Some("antigravity-env")),
         };

@@ -194,4 +194,27 @@ fn chats_run_on_codex_and_answer_approvals() {
     let Some(Entry::Tool { result: Some(result), .. }) = tools.last() else { panic!() };
     assert!(result.is_error && result.content.iter().any(|part| matches!(part, serpis_ai::UserContent::Text { text } if text.contains("The quote isn't in the report"))), "{result:#?}");
     assert!(world.host.notices.is_empty(), "{:?}", world.host.notices);
+    offered_only_the_skills_it_lacks(&mut world);
+}
+
+/// Part of the one test: HOME is the process's, set once.
+fn offered_only_the_skills_it_lacks(world: &mut World) {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+    let skill = |dir: PathBuf, name: &str| {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: The {name} skill.\n---\nDo {name}.\n")).unwrap();
+    };
+    skill(home.join("agent/skills/eng/craft"), "craft");
+    std::fs::create_dir_all(home.join("agent/skills/eng/craft/references")).unwrap();
+    std::fs::write(home.join("agent/skills/eng/craft/references/more.md"), "---\ndescription: not a skill\n---\n").unwrap();
+    skill(home.join("agent/skills/rust"), "rust");
+    skill(home.join(".codex/skills/engineering/rust"), "rust");
+    skill(world.work.join(".codex/skills/deploy"), "deploy");
+    skill(home.join("agent/skills/deploy"), "deploy");
+    let mut chat = world.chat();
+    chat.submit(&mut world.host, "which skills".into(), vec![], false, None).unwrap();
+    world.finish(&mut chat);
+    let said = last_text(&chat);
+    assert!(said.starts_with("skills: craft, "), "{said}");
+    assert!(!said.contains("rust") && !said.contains("deploy") && !said.contains("more"), "those it has itself, and a skill's references, aren't offered: {said}");
 }

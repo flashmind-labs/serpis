@@ -350,9 +350,12 @@ costs no restart (`claude-code-skills-restart` = `true` restarts it, resuming, t
 them, `/skill:name` sends one of serpis's, and Claude Code's own you call as it does, `/name`.
 serpis's own agent doesn't see Claude Code's skills (`agent-skills-claude` adds them).
 
-Codex chats use the skills Codex finds itself and also receive Serpis's skill list in their
-thread instructions (`codex-skills`; `codex-skills-restart` restarts the app-server and resumes
-the thread when that list changes). `/skill:name` still expands a Serpis skill explicitly.
+Codex chats use the skills Codex finds itself (`~/.codex/skills`, the project's `.codex/skills`)
+and also receive Serpis's skill list in their thread instructions, without those Codex already
+has under the same name (`codex-skills`; `codex-skills-restart` restarts the app-server and
+resumes the thread when that list changes). Antigravity chats do the same with its
+`~/.gemini/config/skills` (`antigravity-skills`). `/skill:name` still expands a Serpis skill
+explicitly.
 
 ## Notifications
 
