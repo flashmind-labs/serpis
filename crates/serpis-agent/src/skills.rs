@@ -31,9 +31,11 @@ impl Skill {
 pub struct Places {
     /// serpis's agent directory (`~/.serpis/agent`): its `skills`.
     pub agent_dir: PathBuf,
-    /// pi's (`~/.pi/agent`), read after serpis's: its `skills`, and its project folder's
-    /// (`.pi/skills`).
+    /// pi's (`~/.pi/agent`): its `skills`, read only when serpis's agent directory has no
+    /// `skills`.
     pub pi_dir: Option<PathBuf>,
+    /// The paths pi's `skills` setting adds, read with pi's `skills`.
+    pub pi_paths: Vec<PathBuf>,
     /// The working directory: its `.pi/skills`, and `.agents/skills` up to the repository root.
     pub cwd: PathBuf,
     /// More files or directories (pi's `skills` setting, `agent-skill-paths`).
@@ -117,9 +119,12 @@ pub fn rules(skills: &[Skill], also: &HashSet<String>, nudge: &str) -> Vec<Strin
 pub fn discover(p: &Places) -> Vec<Skill> {
     let mut found = Vec::new();
     let home = &p.home;
-    let mut dirs: Vec<(PathBuf, &str)> = vec![(p.agent_dir.join("skills"), "user")];
-    if let Some(pi) = &p.pi_dir {
+    let own = p.agent_dir.join("skills");
+    let pi = p.pi_dir.as_ref().filter(|_| !own.exists());
+    let mut dirs: Vec<(PathBuf, &str)> = vec![(own.clone(), "user")];
+    if let Some(pi) = pi {
         dirs.push((pi.join("skills"), "pi"));
+        dirs.extend(p.pi_paths.iter().map(|d| (d.clone(), "pi")));
     }
     dirs.extend([(p.cwd.join(".pi").join("skills"), "project"), (home.join(".agents").join("skills"), "user")]);
     // `.agents/skills` from the working directory up, stopping at the repository's root.
@@ -406,11 +411,16 @@ mod tests {
         // The project's own, and one by a name already taken (the first wins).
         write(&cwd.join(".pi/skills/deploy/SKILL.md"), "---\ndescription: Deploy <it> & check.\n---\nRun ./deploy.sh.\n");
         write(&cwd.join(".agents/skills/review/SKILL.md"), "---\nname: review\ndescription: Another.\n---\n");
-        // pi's own folder, after serpis's.
+        // pi's: its folder and the paths its settings add, unused while serpis has its own.
         write(&root.join("pi/skills/pi-only/SKILL.md"), "---\ndescription: From pi.\n---\n");
-        let skills = discover(&Places { agent_dir: agent.clone(), pi_dir: Some(root.join("pi")), cwd: cwd.clone(), paths: vec![], claude: false, home: root.join("home"), builtin: vec![] });
+        write(&root.join("pi-extra/added/SKILL.md"), "---\ndescription: Added by pi's settings.\n---\n");
+        let places = Places { agent_dir: agent.clone(), pi_dir: Some(root.join("pi")), pi_paths: vec![root.join("pi-extra")], cwd: cwd.clone(), paths: vec![], claude: false, home: root.join("home"), builtin: vec![] };
+        let skills = discover(&places);
         let names: Vec<(&str, &str)> = skills.iter().map(|s| (s.name.as_str(), s.source.as_str())).collect();
-        assert_eq!(names, [("review", "user"), ("quiet", "user"), ("pi-only", "pi"), ("deploy", "project")], "named by their folder when frontmatter doesn't");
+        assert_eq!(names, [("review", "user"), ("quiet", "user"), ("deploy", "project")], "named by their folder when frontmatter doesn't");
+        let without_own = discover(&Places { agent_dir: root.join("no-agent"), ..places.clone() });
+        let names: Vec<(&str, &str)> = without_own.iter().map(|s| (s.name.as_str(), s.source.as_str())).collect();
+        assert_eq!(names, [("pi-only", "pi"), ("added", "pi"), ("deploy", "project"), ("review", "project")]);
         let prompt = for_prompt(&skills, "read");
         assert!(prompt.contains("<name>review</name>") && prompt.contains("Deploy &lt;it&gt; &amp; check."), "{prompt}");
         assert!(!prompt.contains("quiet"), "an explicit-only skill isn't offered");

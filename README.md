@@ -332,9 +332,9 @@ Chats on serpis's own agent have skills the way pi has them (the Agent Skills fo
 agentskills.io): a folder with a `SKILL.md` whose frontmatter names it and says when it applies.
 The system prompt lists each skill's name, description and file, and the agent reads the file
 when a task matches; `disable-model-invocation: true` keeps one out of that list. serpis's own
-live in `~/.serpis/agent/skills`; pi's (`~/.pi/agent/skills`, and the paths its `skills` setting
-adds) come next, so skills you made for pi work as they are (`agent-skills-pi` = `false` leaves
-them out). Then the project's `.pi/skills`, `~/.agents/skills` and `.agents/skills` up to the
+live in `~/.serpis/agent/skills`. Without that folder, pi's (`~/.pi/agent/skills`, and the paths
+its `skills` setting adds) are used instead, so skills you made for pi work as they are
+(`agent-skills-pi` = `false` leaves them out). Then the project's `.pi/skills`, `~/.agents/skills` and `.agents/skills` up to the
 repository's root, and `agent-skill-paths`; the first of a name wins. `agent-skills-claude` adds
 Claude Code's (`~/.claude/skills`), `agent-skills` = `false` turns them off.
 

@@ -93,11 +93,11 @@ fn a_chat_runs_without_a_window_and_shows_elsewhere() {
     std::fs::create_dir_all(&agent).unwrap();
     std::fs::write(work.join("f0.txt"), "zero\n").unwrap();
     std::fs::write(work.join("f1.txt"), "one\n").unwrap();
-    // A skill of the user's (pi's folder) and one of the project's.
+    // A skill of the user's and one of the project's.
     for (dir, text) in [
         (agent.join("skills/eng/review"), "---\nname: review\ndescription: Review a change. Use when asked to review.\n---\nRead the whole diff first.\n"),
         (work.join(".pi/skills/deploy"), "---\ndescription: Deploy the project.\n---\nRun the deploy script.\n"),
-        // pi's own folder (~/.pi/agent/skills): serpis reads it too.
+        // pi's own folder (~/.pi/agent/skills): unused, as serpis's agent directory has skills.
         (home.join(".pi/agent/skills/grill"), "---\ndescription: Grill the plan.\n---\nAsk hard questions.\n"),
         // Claude Code's own: not for serpis's agent.
         (home.join(".claude/skills/pdf"), "---\ndescription: Work with PDFs.\n---\nUse the pdf tools.\n"),
@@ -183,7 +183,7 @@ fn a_chat_runs_without_a_window_and_shows_elsewhere() {
     assert!(system.contains("You are an expert coding assistant") && system.contains("Always answer in British English.") && system.contains("Run the tests before saying it works."), "{system}");
     // Last, the ones serpis comes with, and the rule to end each task with a report written so.
     // The challenge and whiteboard skills are by name only: not offered in <available_skills>.
-    assert_eq!(chat.skills(&host).iter().map(|s| (s.name.as_str(), s.source.as_str())).collect::<Vec<_>>(), [("review", "user"), ("grill", "pi"), ("deploy", "project"), ("report", "serpis"), ("diagrams", "serpis"), ("challenge", "serpis"), ("whiteboard", "serpis")]);
+    assert_eq!(chat.skills(&host).iter().map(|s| (s.name.as_str(), s.source.as_str())).collect::<Vec<_>>(), [("review", "user"), ("deploy", "project"), ("report", "serpis"), ("diagrams", "serpis"), ("challenge", "serpis"), ("whiteboard", "serpis")]);
     assert!(system.contains("<name>report</name>") && system.contains("your last message is a report"), "{system}");
     assert!(system.contains("**Whiteboard:**"), "{system}");
     assert!(!system.contains("<name>challenge</name>") && !system.contains("<name>whiteboard</name>"), "{system}");

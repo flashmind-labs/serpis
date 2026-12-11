@@ -1134,27 +1134,27 @@ impl Chat {
         prompt
     }
 
-    /// Where this chat's skills are looked for: the agent directory's `skills`, the project's
-    /// (`.pi/skills`, `.agents/skills`), `agent-skill-paths` and pi's `skills` setting, and
-    /// Claude Code's skill folders (`agent-skills-claude`).
+    /// Where this chat's skills are looked for: the agent directory's `skills` (else pi's, with
+    /// the paths its `skills` setting adds), the project's (`.pi/skills`, `.agents/skills`),
+    /// `agent-skill-paths`, and Claude Code's skill folders (`agent-skills-claude`).
     fn skill_places(&self, host: &dyn Host) -> serpis_agent::skills::Places {
         let agent_dir = host.registry().paths().agent_dir.clone();
-        let mut paths: Vec<PathBuf> = match host.var("agent-skill-paths") {
+        let paths: Vec<PathBuf> = match host.var("agent-skill-paths") {
             Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(expand_home).collect(),
             _ => Vec::new(),
         };
-        // pi's: its skills folder, and the paths its `skills` setting adds (from its directory).
         let pi_dir = host.var_bool("agent-skills-pi", true).then(serpis_ai::Paths::pi_agent_dir);
+        let mut pi_paths = Vec::new();
         if let Some(pi) = &pi_dir {
             let settings: Option<Value> = std::fs::read_to_string(pi.join("settings.json")).ok().and_then(|t| serpis_json::from_str(&t).ok());
             if let Some(Value::Array(a)) = settings.as_ref().and_then(|v| v.get("skills")) {
-                paths.extend(a.iter().filter_map(Value::as_str).filter(|p| !p.starts_with('!') && !p.starts_with('-')).map(|p| {
+                pi_paths.extend(a.iter().filter_map(Value::as_str).filter(|p| !p.starts_with('!') && !p.starts_with('-')).map(|p| {
                     let p = expand_home(p.trim_start_matches('+'));
                     if p.is_absolute() { p } else { pi.join(p) }
                 }));
             }
         }
-        serpis_agent::skills::Places { agent_dir, pi_dir, cwd: self.cwd.clone(), paths, claude: host.var_bool("agent-skills-claude", false), home: dirs::home_dir().unwrap_or_default(), builtin: [("report", "chat-report-skill"), ("diagrams", "chat-diagrams"), ("challenge", "chat-report-challenge"), ("whiteboard", "chat-whiteboard")].into_iter().filter(|(_, var)| host.var_bool(var, true)).map(|(name, _)| name.to_string()).collect() }
+        serpis_agent::skills::Places { agent_dir, pi_dir, pi_paths, cwd: self.cwd.clone(), paths, claude: host.var_bool("agent-skills-claude", false), home: dirs::home_dir().unwrap_or_default(), builtin: [("report", "chat-report-skill"), ("diagrams", "chat-diagrams"), ("challenge", "chat-report-challenge"), ("whiteboard", "chat-whiteboard")].into_iter().filter(|(_, var)| host.var_bool(var, true)).map(|(name, _)| name.to_string()).collect() }
     }
 
     /// The skills this chat has (none with `agent-skills` off).

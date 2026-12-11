@@ -142,7 +142,8 @@ impl Paths {
     pub fn models_store(&self) -> PathBuf {
         self.agent_dir.join("models-store.json")
     }
-    /// pi's directory, used as a fallback source for `models.json` and `auth.json`.
+    /// pi's directory: its `models.json`, `auth.json` and `models-store.json` are read when serpis
+    /// has no file of that name.
     pub fn pi_agent_dir() -> PathBuf {
         dirs::home_dir().unwrap_or_default().join(".pi").join("agent")
     }
@@ -211,18 +212,12 @@ impl Registry {
                 None
             })
             .unwrap_or_default();
-        let mut catalog: BTreeMap<String, StoreEntry> = read_json(&self.paths.models_store())
+        let catalog: BTreeMap<String, StoreEntry> = read_json(&pick(self.paths.models_store(), "models-store.json"))
             .unwrap_or_else(|e| {
                 errors.push(format!("{e:#}"));
                 None
             })
             .unwrap_or_default();
-        // Seed from pi's store when ours lacks a provider (e.g. OpenRouter's live list).
-        if let Ok(Some(pi_store)) = read_json::<BTreeMap<String, StoreEntry>>(&pi_dir.join("models-store.json")) {
-            for (k, v) in pi_store {
-                catalog.entry(k).or_insert(v);
-            }
-        }
         let mut st = self.state.write().unwrap();
         st.models_file = models_file;
         st.auth = auth;
