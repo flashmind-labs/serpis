@@ -3,19 +3,23 @@
 use egui::Event;
 
 use crate::editor::Editor;
-use crate::keys::{KeyChord, Mods, chord_from_egui};
+use crate::keys::{KeyChord, Mods, chord_from_egui_with_super};
 use crate::packages::vim;
 
 pub struct App {
     pub ed: Editor,
     frame_start: Option<std::time::Instant>,
     last_title: String,
+    // Track Super/Win keys on non-macOS: egui::Modifiers only exposes `mac_cmd` on macOS,
+    // while egui 0.38 surfaces physical `SuperLeft`/`SuperRight` key events on every platform.
+    super_left: bool,
+    super_right: bool,
     _rt: Option<tokio::runtime::Runtime>,
 }
 
 impl App {
     pub fn new(ed: Editor, rt: tokio::runtime::Runtime) -> Self {
-        App { ed, frame_start: None, last_title: String::new(), _rt: Some(rt) }
+        App { ed, frame_start: None, last_title: String::new(), super_left: false, super_right: false, _rt: Some(rt) }
     }
 }
 
@@ -35,7 +39,13 @@ impl eframe::App for App {
         self.ed.frame_parts.clear();
         // Context menus are egui popups: let them see ESC so it closes them.
         let popup_open = egui::Popup::is_any_open(ctx);
+        if !raw.focused {
+            self.super_left = false;
+            self.super_right = false;
+        }
         let ed = &mut self.ed;
+        let super_left = &mut self.super_left;
+        let super_right = &mut self.super_right;
         let mut keep = Vec::with_capacity(raw.events.len());
         let mut events = std::mem::take(&mut raw.events);
         events.append(&mut ed.injected_events);
@@ -46,13 +56,35 @@ impl eframe::App for App {
                 tracing::debug!(target: "serpis::input", "{ev:?}");
             }
             match ev {
+                Event::WindowFocused(false) => {
+                    *super_left = false;
+                    *super_right = false;
+                    ed.skip_text = false;
+                    keep.push(ev);
+                }
+                Event::Key { key: egui::Key::SuperLeft, pressed, .. } => {
+                    *super_left = pressed;
+                    ed.skip_text = false;
+                }
+                Event::Key { key: egui::Key::SuperRight, pressed, .. } => {
+                    *super_right = pressed;
+                    ed.skip_text = false;
+                }
                 // ESC drops a window drag without moving anything.
                 Event::Key { key: egui::Key::Escape, pressed: true, .. } if ed.drag.is_some() => {
                     ed.drag = None;
+                    ed.skip_text = false;
                 }
-                ev @ Event::Key { key: egui::Key::Escape, .. } if popup_open => keep.push(ev),
+                ev @ Event::Key { key: egui::Key::Escape, .. } if popup_open => {
+                    ed.skip_text = false;
+                    keep.push(ev);
+                }
                 Event::Key { key, pressed: true, repeat, modifiers, .. } => {
-                    let Some(chord) = chord_from_egui(key, modifiers) else { continue };
+                    let super_down = *super_left || *super_right;
+                    let Some(chord) = chord_from_egui_with_super(key, modifiers, super_down) else {
+                        ed.skip_text = false;
+                        continue;
+                    };
                     // Option+letter types characters on macOS unless the chord is bound
                     // (or the buffer is a terminal, where Meta is meaningful).
                     let meta_only = chord.mods.meta && !chord.mods.ctrl && !chord.mods.sup;
@@ -63,17 +95,22 @@ impl eframe::App for App {
                             continue;
                         }
                     }
-                    // Option+key also emits its character (e.g. "å"); Ctrl/Cmd do not.
-                    ed.skip_text = meta_only && matches!(chord.key, crate::keys::Key::Char(_));
+                    // Option+key also emits its character (e.g. "å"); on non-macOS, Super+key
+                    // also emits `Event::Text` because egui-winit only suppresses text for Ctrl/Cmd.
+                    let emits_text = matches!(chord.key, crate::keys::Key::Char(_)) || chord.is("space");
+                    let non_mac_super_text = !cfg!(target_os = "macos") && chord.mods.sup && !chord.mods.ctrl;
+                    ed.skip_text = (meta_only || non_mac_super_text) && emits_text;
                     ed.key_repeat = repeat;
                     ed.handle_chord(chord);
                     ed.key_repeat = false;
                 }
                 Event::Key { key, pressed: false, modifiers, .. } => {
+                    ed.skip_text = false;
                     if ed.minibuffer.is_none() && !ed.sidebar.focused {
                         let id = ed.current_buffer();
+                        let super_down = *super_left || *super_right;
                         ed.with_buffer_as::<crate::buffers::terminal::TerminalBuffer, _>(id, |t, _| {
-                            t.handle_key_release(key, modifiers);
+                            t.handle_key_release(key, modifiers, super_down);
                         });
                     }
                 }
@@ -95,8 +132,9 @@ impl eframe::App for App {
                 }
                 // Cmd-V with only an image on the clipboard (a screenshot).
                 Event::PasteImage(img) => {
-                    let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
-                    if let Some(png) = crate::images::png_from_rgba(img.size[0] as u32, img.size[1] as u32, &rgba) {
+                    let rgba: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+                    let [w, h] = img.resolution();
+                    if let Some(png) = crate::images::png_from_rgba(w as u32, h as u32, &rgba) {
                         ed.paste_image(&png);
                     }
                 }
@@ -169,5 +207,108 @@ impl eframe::App for App {
         for id in ids {
             self.ed.kill_buffer(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use eframe::App as _;
+    use egui::{Event, Key, Modifiers, RawInput};
+
+    use super::*;
+
+    fn key_ev(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_super_key_bindings_and_text_suppression() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let ctx = egui::Context::default();
+        let mut ed = Editor::new(ctx.clone(), rt.handle().clone());
+        ed.define_buffer_kind("text", "test", |_, _| Ok(Box::new(crate::buffers::text::TextBuffer::new(""))));
+        let buf = ed.create_buffer("text", Some("scratch"), &serde_json::Value::Null).unwrap();
+        ed.show_buffer(buf);
+
+        let fired: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        for (seq, label) in [("s-p", "s-p"), ("s-P", "s-P"), ("s-SPC", "s-SPC")] {
+            let f = fired.clone();
+            ed.define_command(label, "", "test", move |_, _| {
+                f.lock().unwrap().push(label);
+                Ok(())
+            });
+            ed.bind("global", seq, label, "test");
+        }
+
+        let mut app = App::new(ed, rt);
+        let send = |app: &mut App, events: Vec<Event>| {
+            let mut raw = RawInput { focused: true, events, ..Default::default() };
+            app.raw_input_hook(&ctx, &mut raw);
+        };
+
+        let text_of = |app: &mut App| {
+            app.ed.with_buffer_as::<crate::buffers::text::TextBuffer, _>(buf, |b, _| b.area.text()).unwrap()
+        };
+
+        // SuperLeft + p triggers s-p and suppresses companion Event::Text("p").
+        send(&mut app, vec![
+            key_ev(Key::SuperLeft, true, Modifiers::NONE),
+            key_ev(Key::P, true, Modifiers::NONE),
+            Event::Text("p".into()),
+            key_ev(Key::P, false, Modifiers::NONE),
+            key_ev(Key::SuperLeft, false, Modifiers::NONE),
+        ]);
+        assert_eq!(*fired.lock().unwrap(), vec!["s-p"]);
+        assert_eq!(text_of(&mut app), "");
+
+        // SuperRight + Space triggers s-SPC and suppresses companion Event::Text(" ").
+        send(&mut app, vec![
+            key_ev(Key::SuperRight, true, Modifiers::NONE),
+            key_ev(Key::Space, true, Modifiers::NONE),
+            Event::Text(" ".into()),
+            key_ev(Key::Space, false, Modifiers::NONE),
+            key_ev(Key::SuperRight, false, Modifiers::NONE),
+        ]);
+        assert_eq!(*fired.lock().unwrap(), vec!["s-p", "s-SPC"]);
+        assert_eq!(text_of(&mut app), "");
+
+        // SuperLeft + Shift + P triggers s-P and suppresses companion Event::Text("P").
+        send(&mut app, vec![
+            key_ev(Key::SuperLeft, true, Modifiers::NONE),
+            key_ev(Key::P, true, Modifiers::SHIFT),
+            Event::Text("P".into()),
+            key_ev(Key::P, false, Modifiers::SHIFT),
+            key_ev(Key::SuperLeft, false, Modifiers::NONE),
+        ]);
+        assert_eq!(*fired.lock().unwrap(), vec!["s-p", "s-SPC", "s-P"]);
+        assert_eq!(text_of(&mut app), "");
+
+        // Holding both Super keys and releasing one keeps Super active until both are released.
+        send(&mut app, vec![
+            key_ev(Key::SuperLeft, true, Modifiers::NONE),
+            key_ev(Key::SuperRight, true, Modifiers::NONE),
+            key_ev(Key::SuperRight, false, Modifiers::NONE),
+            key_ev(Key::P, true, Modifiers::NONE),
+            Event::Text("p".into()),
+            key_ev(Key::P, false, Modifiers::NONE),
+            key_ev(Key::SuperLeft, false, Modifiers::NONE),
+        ]);
+        assert_eq!(*fired.lock().unwrap(), vec!["s-p", "s-SPC", "s-P", "s-p"]);
+        assert_eq!(text_of(&mut app), "");
+
+        // Focus loss clears Super so it never sticks; subsequent plain typing inserts text.
+        send(&mut app, vec![
+            key_ev(Key::SuperLeft, true, Modifiers::NONE),
+            Event::WindowFocused(false),
+            Event::WindowFocused(true),
+            key_ev(Key::P, true, Modifiers::NONE),
+            Event::Text("p".into()),
+            key_ev(Key::P, false, Modifiers::NONE),
+        ]);
+        assert_eq!(*fired.lock().unwrap(), vec!["s-p", "s-SPC", "s-P", "s-p"]);
+        assert_eq!(text_of(&mut app), "p");
     }
 }

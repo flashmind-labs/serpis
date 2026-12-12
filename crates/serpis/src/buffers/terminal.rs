@@ -797,7 +797,7 @@ impl TerminalBuffer {
     }
 
     /// Forward a key release when the program asked for Kitty keyboard event reporting.
-    pub fn handle_key_release(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+    pub fn handle_key_release(&mut self, key: egui::Key, modifiers: egui::Modifiers, super_down: bool) {
         if self.exited || self.copy_mode {
             return;
         }
@@ -816,7 +816,7 @@ impl TerminalBuffer {
         if modifiers.shift {
             mods |= key::Mods::SHIFT;
         }
-        if cfg!(target_os = "macos") && modifiers.mac_cmd {
+        if if cfg!(target_os = "macos") { modifiers.mac_cmd } else { super_down } {
             mods |= key::Mods::SUPER;
         }
         self.key_ev
@@ -3512,7 +3512,7 @@ mod tests {
 
         // Key release emits `:3` event type directly to sink.
         t.out.clear();
-        t.handle_key_release(egui::Key::Escape, egui::Modifiers::NONE);
+        t.handle_key_release(egui::Key::Escape, egui::Modifiers::NONE, false);
         assert_eq!(drain_written(&rd), b"\x1b[27;1:3u");
     }
 

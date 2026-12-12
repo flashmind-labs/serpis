@@ -1544,8 +1544,8 @@ pub(crate) fn api(lua: &Lua) -> mlua::Result<Table> {
                 let main = e.main_sender();
                 let quiet = quiet.unwrap_or(false);
                 e.ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
-                    let [w, h] = img.size;
-                    let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                    let [w, h] = img.resolution();
+                    let bytes: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
                     let r = image::RgbaImage::from_raw(w as u32, h as u32, bytes).map(|i| i.save(&path));
                     main.send(move |e| match r {
                         Some(Ok(())) if quiet => {}
@@ -1567,17 +1567,19 @@ pub(crate) fn api(lua: &Lua) -> mlua::Result<Table> {
         })?,
     )?;
     // Inject raw platform input: key name as egui names it ("A", "Enter", "Backslash"),
-    // modifiers as a list ("cmd", "ctrl", "alt", "shift").
+    // modifiers as a list ("cmd", "super", "ctrl", "alt", "shift").
     debug.set(
         "key",
         lua.create_function(|_, (name, mods): (String, Option<Vec<String>>)| {
             let key = egui::Key::from_name(&name).ok_or_else(|| mlua::Error::runtime(format!("unknown key {name}")))?;
             let mut m = egui::Modifiers::NONE;
+            let mut sup = false;
             for x in mods.unwrap_or_default() {
                 match x.as_str() {
-                    "cmd" => {
+                    "cmd" | "super" => {
                         m.mac_cmd = cfg!(target_os = "macos");
-                        m.command = true;
+                        m.command = cfg!(target_os = "macos");
+                        sup = !cfg!(target_os = "macos");
                     }
                     "ctrl" => m.ctrl = true,
                     "alt" => m.alt = true,
@@ -1586,8 +1588,26 @@ pub(crate) fn api(lua: &Lua) -> mlua::Result<Table> {
                 }
             }
             ed(|e| {
+                if sup {
+                    e.injected_events.push(egui::Event::Key {
+                        key: egui::Key::SuperLeft,
+                        physical_key: Some(egui::Key::SuperLeft),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
                 e.injected_events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: m });
                 e.injected_events.push(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: m });
+                if sup {
+                    e.injected_events.push(egui::Event::Key {
+                        key: egui::Key::SuperLeft,
+                        physical_key: Some(egui::Key::SuperLeft),
+                        pressed: false,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
                 e.ctx.request_repaint();
             })
         })?,

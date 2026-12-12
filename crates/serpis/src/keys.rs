@@ -218,12 +218,19 @@ fn shift_ascii(c: char) -> char {
 /// Convert an egui key + modifiers into a chord. Printable keys without command modifiers
 /// return `None`: they arrive as `Event::Text` instead (which respects keyboard layouts).
 pub fn chord_from_egui(key: egui::Key, m: egui::Modifiers) -> Option<KeyChord> {
+    chord_from_egui_with_super(key, m, false)
+}
+
+/// Like [`chord_from_egui`], with an explicit `super_down` flag for non-macOS platforms where
+/// `egui::Modifiers` does not carry the Super/Win modifier (tracked via `Key::SuperLeft` /
+/// `Key::SuperRight`).
+pub fn chord_from_egui_with_super(key: egui::Key, m: egui::Modifiers, super_down: bool) -> Option<KeyChord> {
     use egui::Key as K;
     let mods = Mods {
         ctrl: m.ctrl,
         meta: m.alt,
         shift: m.shift,
-        sup: if cfg!(target_os = "macos") { m.mac_cmd } else { false },
+        sup: if cfg!(target_os = "macos") { m.mac_cmd } else { super_down },
     };
     let named = |n: &str| Some(KeyChord::named(n).with(mods));
     let printable = |c: char| -> Option<KeyChord> {
@@ -291,14 +298,20 @@ mod tests {
     /// What a keyboard delivers for a bound chord: plain characters (and space) arrive as
     /// typed text, everything else as a key event.
     fn delivered(c: &KeyChord) -> Option<KeyChord> {
-        let mods = egui::Modifiers { alt: c.mods.meta, ctrl: c.mods.ctrl, shift: c.mods.shift, mac_cmd: c.mods.sup, command: c.mods.sup, };
+        let mods = egui::Modifiers {
+            alt: c.mods.meta,
+            ctrl: c.mods.ctrl,
+            shift: c.mods.shift,
+            mac_cmd: cfg!(target_os = "macos") && c.mods.sup,
+            command: if cfg!(target_os = "macos") { c.mods.sup } else { c.mods.ctrl },
+        };
         match &c.key {
             Key::Char(ch) if !c.mods.is_command() => Some(KeyChord::ch(*ch)),
             Key::Named(n) if n == "space" && !c.mods.is_command() && !c.mods.shift => Some(KeyChord::ch(' ')),
             Key::Char(ch) => {
                 let shift = ch.is_ascii_uppercase();
                 let key = egui::Key::from_name(&ch.to_ascii_uppercase().to_string())?;
-                chord_from_egui(key, egui::Modifiers { shift: mods.shift || shift, ..mods })
+                chord_from_egui_with_super(key, egui::Modifiers { shift: mods.shift || shift, ..mods }, c.mods.sup)
             }
             Key::Named(n) => {
                 let name = match n.as_str() {
@@ -311,9 +324,9 @@ mod tests {
                     "down" => "ArrowDown",
                     "left" => "ArrowLeft",
                     "right" => "ArrowRight",
-                    other => return egui::Key::from_name(&other.to_uppercase()).and_then(|k| chord_from_egui(k, mods)),
+                    other => return egui::Key::from_name(&other.to_uppercase()).and_then(|k| chord_from_egui_with_super(k, mods, c.mods.sup)),
                 };
-                chord_from_egui(egui::Key::from_name(name)?, mods)
+                chord_from_egui_with_super(egui::Key::from_name(name)?, mods, c.mods.sup)
             }
         }
     }
@@ -322,11 +335,8 @@ mod tests {
     /// space arrived as a character while bindings named it).
     #[test]
     fn bindings_match_real_input() {
-        for s in ["SPC", "C-SPC", "a", "A", ":", "s-p", "s-P", "s--", "s-=", "s-+", "s-0", "C-s-3", "C-x", "M-x", "RET", "ESC", "TAB", "DEL", "<up>", "C-w H", "<f5>"] {
+        for s in ["SPC", "C-SPC", "s-SPC", "a", "A", ":", "s-p", "s-P", "s--", "s-=", "s-+", "s-0", "C-s-3", "C-x", "M-x", "RET", "s-RET", "ESC", "TAB", "DEL", "<up>", "C-w H", "<f5>"] {
             for chord in parse_seq(s).unwrap() {
-                if cfg!(not(target_os = "macos")) && chord.mods.sup {
-                    continue;
-                }
                 assert_eq!(delivered(&chord).as_ref(), Some(&chord), "{s}");
             }
         }
@@ -352,10 +362,13 @@ mod tests {
         assert_eq!(chord_from_egui(egui::Key::Slash, ctrl_shift), Some("C-?".parse().unwrap()));
         assert_eq!(chord_from_egui(egui::Key::Period, alt_shift), Some("M->".parse().unwrap()));
         assert_eq!(chord_from_egui(egui::Key::Comma, alt_shift), Some("M-<".parse().unwrap()));
-        if cfg!(target_os = "macos") {
-            let cmd_shift = egui::Modifiers { mac_cmd: true, command: true, shift: true, ..egui::Modifiers::NONE };
-            assert_eq!(chord_from_egui(egui::Key::Equals, cmd_shift), Some("s-+".parse().unwrap()));
-            assert_eq!(chord_from_egui(egui::Key::Backslash, cmd_shift), Some("s-|".parse().unwrap()));
-        }
+        let sup_shift = egui::Modifiers {
+            mac_cmd: cfg!(target_os = "macos"),
+            command: cfg!(target_os = "macos"),
+            shift: true,
+            ..egui::Modifiers::NONE
+        };
+        assert_eq!(chord_from_egui_with_super(egui::Key::Equals, sup_shift, true), Some("s-+".parse().unwrap()));
+        assert_eq!(chord_from_egui_with_super(egui::Key::Backslash, sup_shift, true), Some("s-|".parse().unwrap()));
     }
 }
