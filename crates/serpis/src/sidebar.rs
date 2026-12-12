@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, FontId, Rect, Sense, Stroke, StrokeKind, Vec2};
@@ -47,7 +48,7 @@ pub struct Tracked {
 }
 
 /// Worktrees and their changes for one repository, from the last background refresh.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitInfo {
     pub worktrees: Vec<git::Worktree>,
     pub status: HashMap<PathBuf, git::Status>,
@@ -81,7 +82,7 @@ pub struct Sidebar {
     roots: HashMap<PathBuf, (Instant, Option<PathBuf>)>,
     pub git: HashMap<PathBuf, GitInfo>,
     git_at: HashMap<PathBuf, Instant>,
-    refreshing: HashSet<PathBuf>,
+    refreshing: Arc<Mutex<HashSet<PathBuf>>>,
     /// Selectable rows as last laid out, and where they were drawn.
     pub rows: Vec<RowRef>,
     pub row_rects: Vec<Rect>,
@@ -594,19 +595,31 @@ pub fn search(ed: &mut Editor, query: &str) -> Vec<Item> {
 pub fn refresh_git(ed: &mut Editor, roots: &[PathBuf], force: bool) {
     let every = Duration::from_secs_f64(ed.var("sidebar-git-refresh").and_then(Value::as_f64).unwrap_or(5.0).max(0.5));
     for root in roots.iter().filter(|r| remote_root(r).is_none()) {
-        if ed.sidebar.refreshing.contains(root) || (!force && ed.sidebar.git_at.get(root).is_some_and(|t| t.elapsed() < every)) {
+        if !force && ed.sidebar.git_at.get(root).is_some_and(|t| t.elapsed() < every) {
             continue;
         }
-        ed.sidebar.refreshing.insert(root.clone());
+        {
+            let mut refreshing = ed.sidebar.refreshing.lock().unwrap();
+            if !refreshing.insert(root.clone()) {
+                continue;
+            }
+        }
         ed.sidebar.git_at.insert(root.clone(), Instant::now());
+        let prev = ed.sidebar.git.get(root).cloned();
+        let refreshing = ed.sidebar.refreshing.clone();
         let main = ed.main_sender();
         let root = root.clone();
         ed.rt.spawn_blocking(move || {
             let worktrees = git::worktrees(&root).unwrap_or_default();
             let status = worktrees.iter().filter(|w| w.path.is_dir()).filter_map(|w| git::status(&w.path).ok().map(|s| (w.path.clone(), s))).collect();
+            let next = GitInfo { worktrees, status };
+            if prev.as_ref() == Some(&next) {
+                refreshing.lock().unwrap().remove(&root);
+                return;
+            }
             main.send(move |ed| {
-                ed.sidebar.refreshing.remove(&root);
-                ed.sidebar.git.insert(root, GitInfo { worktrees, status });
+                ed.sidebar.refreshing.lock().unwrap().remove(&root);
+                ed.sidebar.git.insert(root, next);
             });
         });
     }

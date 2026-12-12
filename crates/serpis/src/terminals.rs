@@ -5,9 +5,9 @@
 //! and the next serpis to start shows it again.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use serpis_proto::wire::{Request, Response, TerminalInfo};
@@ -83,6 +83,10 @@ impl Wires {
         if let Some(c) = self.0.lock().unwrap().clients.get(machine) {
             c.send(request);
         }
+    }
+
+    pub fn client(&self, machine: &str) -> Option<Arc<serpis_node::client::Client>> {
+        self.0.lock().unwrap().clients.get(machine).cloned()
     }
 }
 
@@ -244,11 +248,33 @@ pub struct Polls {
     machines: HashMap<String, Poll>,
 }
 
-#[derive(Default)]
+impl Drop for Polls {
+    fn drop(&mut self) {
+        for p in self.machines.values() {
+            p.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 struct Poll {
-    asked: Option<Instant>,
-    waiting: bool,
+    stop: Arc<AtomicBool>,
+    interval_ms: Arc<AtomicU64>,
     terminals: Vec<TerminalInfo>,
+}
+
+/// Compare two terminal listings ignoring `idle` (seconds since last output), which ticks every
+/// second even when nothing visible changed and is not shown in the UI.
+fn terminals_same(a: &[TerminalInfo], b: &[TerminalInfo]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.name == y.name
+                && x.title == y.title
+                && x.command == y.command
+                && x.cwd == y.cwd
+                && x.foreground == y.foreground
+                && x.attached == y.attached
+                && x.started == y.started
+        })
 }
 
 /// The terminal buffers that show terminals of machines: (buffer, machine, name).
@@ -262,44 +288,61 @@ fn linked(ed: &Editor) -> Vec<(BufferId, String, Option<String>)> {
         .collect()
 }
 
-/// Ask the machines whose terminals buffers show what those are doing, every
-/// `terminal-poll-seconds`.
+/// Keep a background poller running for each machine whose terminals buffers show, updating
+/// every `terminal-poll-seconds` without waking the GUI when nothing changed.
 pub fn tick(ed: &mut Editor) {
-    let every = Duration::from_secs_f64(ed.var("terminal-poll-seconds").and_then(Value::as_f64).unwrap_or(1.0).max(0.2));
+    let every_ms = (ed.var("terminal-poll-seconds").and_then(Value::as_f64).unwrap_or(1.0).max(0.2) * 1000.0).round() as u64;
     let mut machines: Vec<String> = linked(ed).into_iter().map(|(_, m, _)| m).collect();
     machines.sort();
     machines.dedup();
-    let mut next_poll: Option<Duration> = None;
+    ed.remote.terminals.machines.retain(|m, p| {
+        let keep = machines.iter().any(|x| x == m);
+        if !keep {
+            p.stop.store(true, Ordering::Relaxed);
+        }
+        keep
+    });
     for m in machines {
-        // A machine that can't be reached is tried again now and then, not every second.
-        let pause = if crate::remote::is_up(ed, &m) { every } else { Duration::from_secs(10) };
-        let p = ed.remote.terminals.machines.entry(m.clone()).or_default();
-        if p.waiting {
+        if let Some(p) = ed.remote.terminals.machines.get(&m) {
+            p.interval_ms.store(every_ms, Ordering::Relaxed);
             continue;
         }
-        if let Some(t) = p.asked {
-            let elapsed = t.elapsed();
-            if elapsed < pause {
-                let left = pause - elapsed;
-                next_poll = Some(next_poll.map_or(left, |cur| cur.min(left)));
-                continue;
-            }
-        }
-        let p = ed.remote.terminals.machines.get_mut(&m).unwrap();
-        p.waiting = true;
-        p.asked = Some(Instant::now());
-        next_poll = Some(next_poll.map_or(pause, |cur| cur.min(pause)));
-        let m2 = m.clone();
-        crate::remote::request(ed, &m, Request::Terminals, move |ed, r| {
-            let p = ed.remote.terminals.machines.entry(m2).or_default();
-            p.waiting = false;
-            if let Ok(Response::Terminals { terminals }) = r {
-                p.terminals = terminals;
+        let stop = Arc::new(AtomicBool::new(false));
+        let interval_ms = Arc::new(AtomicU64::new(every_ms));
+        ed.remote.terminals.machines.insert(
+            m.clone(),
+            Poll {
+                stop: stop.clone(),
+                interval_ms: interval_ms.clone(),
+                terminals: Vec::new(),
+            },
+        );
+        let wires = ed.remote.wires.clone();
+        let main = ed.main_sender();
+        ed.rt.spawn(async move {
+            let mut last: Option<Vec<TerminalInfo>> = None;
+            while !stop.load(Ordering::Relaxed) {
+                let wait = match wires.client(&m) {
+                    Some(c) if c.is_open() => {
+                        if let Ok(Response::Terminals { terminals }) = c.call(Request::Terminals).await {
+                            let changed = last.as_deref().is_none_or(|prev| !terminals_same(prev, &terminals));
+                            if changed {
+                                last = Some(terminals.clone());
+                                let m2 = m.clone();
+                                main.send(move |ed| {
+                                    if let Some(p) = ed.remote.terminals.machines.get_mut(&m2) {
+                                        p.terminals = terminals;
+                                    }
+                                });
+                            }
+                        }
+                        Duration::from_millis(interval_ms.load(Ordering::Relaxed).max(200))
+                    }
+                    _ => Duration::from_secs(1),
+                };
+                tokio::time::sleep(wait).await;
             }
         });
-    }
-    if let Some(wait) = next_poll {
-        ed.ctx.request_repaint_after(wait);
     }
 }
 

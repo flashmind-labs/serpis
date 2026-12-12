@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -156,6 +156,12 @@ pub const SHELL_FILES: [(&str, &str); 2] = [("zsh/.zshenv", include_str!("../she
 
 /// Write the shell integration to a directory of this user's, and return it.
 pub fn install_shell_integration() -> Option<PathBuf> {
+    static CACHED: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(dir) = CACHED.get()
+        && dir.join("serpis.zsh").is_file()
+    {
+        return Some(dir.clone());
+    }
     let dir = std::env::temp_dir().join(format!("serpis-shell-{}", nix::unistd::getuid()));
     std::fs::create_dir_all(dir.join("zsh")).ok()?;
     for (path, body) in SHELL_FILES {
@@ -164,6 +170,7 @@ pub fn install_shell_integration() -> Option<PathBuf> {
             std::fs::write(&p, body).ok()?;
         }
     }
+    let _ = CACHED.set(dir.clone());
     Some(dir)
 }
 

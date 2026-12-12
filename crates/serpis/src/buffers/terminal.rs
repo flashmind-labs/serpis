@@ -13,11 +13,12 @@
 //! program as cursor keys, backspaces and pastes, each step confirmed by the echoed cursor.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextFormat};
@@ -64,10 +65,40 @@ pub enum PtyMsg {
     Online(bool),
 }
 
+/// Background watcher for a local PTY's foreground process group (`tcgetpgrp`), so idle
+/// terminals (including ones running `nvim`, `tmux`, `ssh`, or a waiting agent) never wake
+/// the GUI repaint loop just to poll `/proc`.
+struct FgWatch {
+    dirty: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    last_input_ms: Arc<AtomicU64>,
+    started: Instant,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl FgWatch {
+    fn note_input(&self) {
+        let ms = self.started.elapsed().as_millis() as u64 + 1;
+        self.last_input_ms.store(ms, Ordering::Relaxed);
+        self.notify.notify_one();
+    }
+
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.notify.notify_one();
+    }
+}
+
+impl Drop for FgWatch {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// Where the program runs.
 enum Io {
     /// A child of this window, on a PTY it holds.
-    Pty { master: Arc<OwnedFd>, child: nix::unistd::Pid, shell: Option<String> },
+    Pty { master: Arc<OwnedFd>, child: nix::unistd::Pid, shell: Option<String>, fg_watch: Option<FgWatch> },
     /// A terminal a machine's terminal node holds.
     Node(Box<crate::terminals::Link>),
 }
@@ -219,9 +250,14 @@ pub struct TerminalBuffer {
     io: Io,
     sink: Sink,
     rx: mpsc::Receiver<PtyMsg>,
+    /// Coalesces PTY reader thread repaint wakeups during output floods.
+    repaint_queued: Arc<AtomicBool>,
+    /// Set when a key/text was sent to the terminal on this frame, cleared once output arrives.
+    typed_this_frame: bool,
     pub images: super::term_images::Images,
     anim_clock: Instant,
     cell: Vec2,
+    cell_metrics_key: Option<(u32, u64, u32)>,
     cols: u16,
     rows: u16,
     pub exited: bool,
@@ -250,6 +286,7 @@ pub struct TerminalBuffer {
     render_cache_key: Option<RenderCacheKey>,
     render_rows: HashMap<RowId, CachedRow>,
     cached_frame: CachedFrame,
+    ascii_atlas: Option<AsciiAtlas>,
     /// Bumped on every chunk of output.
     output_gen: u64,
     origin: Pos2,
@@ -307,6 +344,7 @@ enum DecoKind {
     UnderlineDotted,
     UnderlineDashed,
     Overline,
+    Strikethrough,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -317,17 +355,108 @@ struct RunStyle {
     strikethrough: bool,
 }
 
+/// One printable ASCII cell (`0x21..=0x7E`), rendered directly from egui's font texture atlas
+/// without per-run `LayoutJob` / HarfBuzz shaping.
+#[derive(Clone, Copy)]
+struct AsciiCell {
+    col: u16,
+    /// ASCII codepoint minus `0x21` (`0..94`).
+    glyph: u8,
+    /// Bit 0 = bold, bit 1 = italic.
+    style: u8,
+    fg: Color32,
+}
+
+#[derive(Clone, Copy)]
+struct AsciiGlyph {
+    verts: [(Vec2, Pos2); 4],
+    indices: [u8; 6],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AsciiAtlasKey {
+    font_size_bits: u32,
+    bold_weight_bits: u32,
+    font_epoch: u64,
+    ppp_bits: u32,
+}
+
+struct AsciiAtlas {
+    key: AsciiAtlasKey,
+    last_fill_ratio: f32,
+    variants: [Option<Box<[Option<AsciiGlyph>; 94]>>; 4],
+}
+
+impl AsciiAtlas {
+    fn new(key: AsciiAtlasKey, fill_ratio: f32) -> Self {
+        AsciiAtlas { key, last_fill_ratio: fill_ratio, variants: [None, None, None, None] }
+    }
+
+    fn ensure_variant(&mut self, style: u8, painter: &egui::Painter, font: &FontId, bold_weight: f32) {
+        let idx = (style & 3) as usize;
+        if self.variants[idx].is_some() {
+            return;
+        }
+        let bold = (style & 1) != 0;
+        let italic = (style & 2) != 0;
+        let mut s = String::with_capacity(94 * 2);
+        for b in 0x21u8..=0x7Eu8 {
+            if b > 0x21 {
+                s.push('\n');
+            }
+            s.push(b as char);
+        }
+        let mut job = LayoutJob::default();
+        job.append(&s, 0.0, text_format(font, bold_weight, RunStyle { fg: Color32::WHITE, bold, italic, strikethrough: false }));
+        let galley = painter.layout_job(job);
+        let mut table: Box<[Option<AsciiGlyph>; 94]> = Box::new([None; 94]);
+        for (i, placed) in galley.rows.iter().take(94).enumerate() {
+            let vrange = placed.row.visuals.glyph_vertex_range.clone();
+            let mesh = &placed.row.visuals.mesh;
+            let istart = placed.row.visuals.glyph_index_start;
+            if vrange.len() == 4 && mesh.indices.len() >= istart + 6 {
+                let vs = &mesh.vertices[vrange.clone()];
+                let base = vrange.start as u32;
+                let idxs = &mesh.indices[istart..istart + 6];
+                if idxs.iter().all(|&ix| ix >= base && ix - base < 4) {
+                    table[i] = Some(AsciiGlyph {
+                        verts: [
+                            (vs[0].pos.to_vec2(), vs[0].uv),
+                            (vs[1].pos.to_vec2(), vs[1].uv),
+                            (vs[2].pos.to_vec2(), vs[2].uv),
+                            (vs[3].pos.to_vec2(), vs[3].uv),
+                        ],
+                        indices: [
+                            (idxs[0] - base) as u8,
+                            (idxs[1] - base) as u8,
+                            (idxs[2] - base) as u8,
+                            (idxs[3] - base) as u8,
+                            (idxs[4] - base) as u8,
+                            (idxs[5] - base) as u8,
+                        ],
+                    });
+                }
+            }
+        }
+        self.variants[idx] = Some(table);
+    }
+}
+
 #[derive(Default)]
 struct CachedRow {
     /// Merged horizontal cell background runs: (start_col, col_count, color).
     bgs: Vec<(u16, u16, Color32)>,
-    /// Shaped text runs: (x_offset_from_origin, galley, fallback_color).
+    /// Printable ASCII cells rendered directly from `AsciiAtlas`.
+    ascii: Vec<AsciiCell>,
+    /// Bitmask of style variants (`0..4`) used by `ascii`.
+    ascii_styles: u8,
+    /// Non-ASCII / complex shaped text runs: (x_offset_from_origin, galley, fallback_color).
     galleys: Vec<(f32, Arc<egui::Galley>, Color32)>,
     /// Powerline / box-drawing / block chars: (col, ch, color).
     geom: Vec<(u16, char, Color32)>,
     /// Nerd Font icons: (col, ch, cell_span, color).
     icons: Vec<(u16, char, u8, Color32)>,
-    /// Extra decorations (colored/styled underlines, overlines): (start_col, col_count, kind, color).
+    /// Extra decorations (colored/styled underlines, overlines, strikethrough): (start_col, col_count, kind, color).
     decorations: Vec<(u16, u16, DecoKind, Color32)>,
 }
 
@@ -451,17 +580,168 @@ fn rgb(c: Rgb) -> Color32 {
 }
 
 
+fn compile_prompt_re(pattern: &str) -> Option<regex::Regex> {
+    if pattern == DEFAULT_PROMPT_REGEXP {
+        static DEFAULT_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+        return DEFAULT_RE.get_or_init(|| regex::Regex::new(DEFAULT_PROMPT_REGEXP).ok()).clone();
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<regex::Regex>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap();
+    if let Some(re) = map.get(pattern) {
+        return re.clone();
+    }
+    let re = regex::Regex::new(pattern).ok();
+    if map.len() > 16 {
+        map.clear();
+    }
+    map.insert(pattern.to_string(), re.clone());
+    re
+}
+
+/// Spawn `prog` on a new PTY using `openpty` + `posix_spawn` on Linux, avoiding `fork()`'s
+/// full page-table copy and TLB shootdowns in the multithreaded OpenGL GUI process.
+#[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
+fn spawn_on_pty(
+    ws: &nix::pty::Winsize,
+    prog: &std::ffi::CString,
+    argv: &[std::ffi::CString],
+    env: &[std::ffi::CString],
+    cwd_c: &std::ffi::CString,
+) -> anyhow::Result<(OwnedFd, nix::unistd::Pid)> {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    use nix::libc;
+
+    let pty = nix::pty::openpty(Some(ws), None)?;
+    let _ = fcntl(pty.master.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
+    let _ = fcntl(pty.slave.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
+
+    let mut ptn: libc::c_uint = 0;
+    let got_ptn = unsafe { libc::ioctl(pty.master.as_raw_fd(), libc::TIOCGPTN as _, &mut ptn) } == 0;
+    if !got_ptn {
+        drop(pty);
+        return spawn_on_pty_fork(ws, prog, argv, env, cwd_c);
+    }
+    let slave_path = std::ffi::CString::new(format!("/dev/pts/{ptn}"))?;
+
+    let mut argv_ptrs: Vec<*mut libc::c_char> = argv.iter().map(|s| s.as_ptr() as *mut libc::c_char).collect();
+    argv_ptrs.push(std::ptr::null_mut());
+    let mut env_ptrs: Vec<*mut libc::c_char> = env.iter().map(|s| s.as_ptr() as *mut libc::c_char).collect();
+    env_ptrs.push(std::ptr::null_mut());
+
+    struct AttrGuard(libc::posix_spawnattr_t);
+    impl Drop for AttrGuard {
+        fn drop(&mut self) {
+            unsafe { libc::posix_spawnattr_destroy(&mut self.0) };
+        }
+    }
+    struct ActionsGuard(libc::posix_spawn_file_actions_t);
+    impl Drop for ActionsGuard {
+        fn drop(&mut self) {
+            unsafe { libc::posix_spawn_file_actions_destroy(&mut self.0) };
+        }
+    }
+
+    let mut attr: std::mem::MaybeUninit<libc::posix_spawnattr_t> = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::posix_spawnattr_init(attr.as_mut_ptr()) } != 0 {
+        anyhow::bail!("posix_spawnattr_init failed");
+    }
+    let mut attr = AttrGuard(unsafe { attr.assume_init() });
+
+    let mut actions: std::mem::MaybeUninit<libc::posix_spawn_file_actions_t> = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::posix_spawn_file_actions_init(actions.as_mut_ptr()) } != 0 {
+        anyhow::bail!("posix_spawn_file_actions_init failed");
+    }
+    let mut actions = ActionsGuard(unsafe { actions.assume_init() });
+
+    unsafe {
+        let flags = (libc::POSIX_SPAWN_SETSID as libc::c_short)
+            | (libc::POSIX_SPAWN_SETSIGDEF as libc::c_short)
+            | (libc::POSIX_SPAWN_SETSIGMASK as libc::c_short);
+        if libc::posix_spawnattr_setflags(&mut attr.0, flags) != 0 {
+            anyhow::bail!("posix_spawnattr_setflags failed");
+        }
+        let mut empty_sig: std::mem::MaybeUninit<libc::sigset_t> = std::mem::MaybeUninit::uninit();
+        libc::sigemptyset(empty_sig.as_mut_ptr());
+        let empty_sig = empty_sig.assume_init();
+        libc::posix_spawnattr_setsigmask(&mut attr.0, &empty_sig);
+
+        let mut def_sig: std::mem::MaybeUninit<libc::sigset_t> = std::mem::MaybeUninit::uninit();
+        libc::sigemptyset(def_sig.as_mut_ptr());
+        let mut def_sig = def_sig.assume_init();
+        for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGPIPE, libc::SIGCHLD] {
+            libc::sigaddset(&mut def_sig, sig);
+        }
+        libc::posix_spawnattr_setsigdefault(&mut attr.0, &def_sig);
+
+        if libc::posix_spawn_file_actions_addchdir_np(&mut actions.0, cwd_c.as_ptr()) != 0
+            || libc::posix_spawn_file_actions_addopen(&mut actions.0, 0, slave_path.as_ptr(), libc::O_RDWR, 0) != 0
+            || libc::posix_spawn_file_actions_adddup2(&mut actions.0, 0, 1) != 0
+            || libc::posix_spawn_file_actions_adddup2(&mut actions.0, 0, 2) != 0
+        {
+            anyhow::bail!("posix_spawn file actions setup failed");
+        }
+    }
+
+    let mut pid: libc::pid_t = 0;
+    let rc = unsafe {
+        libc::posix_spawn(
+            &mut pid,
+            prog.as_ptr(),
+            &actions.0,
+            &attr.0,
+            argv_ptrs.as_ptr(),
+            env_ptrs.as_ptr(),
+        )
+    };
+    drop(pty.slave);
+    if rc != 0 {
+        anyhow::bail!("posix_spawn({prog:?}): {}", std::io::Error::from_raw_os_error(rc));
+    }
+    Ok((pty.master, nix::unistd::Pid::from_raw(pid)))
+}
+
+#[cfg(not(all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))))]
+fn spawn_on_pty(
+    ws: &nix::pty::Winsize,
+    prog: &std::ffi::CString,
+    argv: &[std::ffi::CString],
+    env: &[std::ffi::CString],
+    cwd_c: &std::ffi::CString,
+) -> anyhow::Result<(OwnedFd, nix::unistd::Pid)> {
+    spawn_on_pty_fork(ws, prog, argv, env, cwd_c)
+}
+
+fn spawn_on_pty_fork(
+    ws: &nix::pty::Winsize,
+    prog: &std::ffi::CString,
+    argv: &[std::ffi::CString],
+    env: &[std::ffi::CString],
+    cwd_c: &std::ffi::CString,
+) -> anyhow::Result<(OwnedFd, nix::unistd::Pid)> {
+    use nix::pty::{ForkptyResult, forkpty};
+    // SAFETY: the child only calls async-signal-safe functions (chdir, execve, _exit).
+    match unsafe { forkpty(ws, None)? } {
+        ForkptyResult::Child => {
+            unsafe {
+                nix::libc::chdir(cwd_c.as_ptr());
+            }
+            let _ = nix::unistd::execve(prog, argv, env);
+            unsafe { nix::libc::_exit(127) }
+        }
+        ForkptyResult::Parent { child, master } => Ok((master, child)),
+    }
+}
+
 /// The user's shell on a new PTY: a login shell, or one that runs `command` and ends.
-fn spawn_shell(cwd: &std::path::Path, cols: u16, rows: u16, integration: bool, command: Option<&str>) -> anyhow::Result<(OwnedFd, nix::unistd::Pid, Option<String>)> {
-    use nix::pty::{ForkptyResult, Winsize, forkpty};
-    let ws = Winsize {
+fn spawn_shell(cwd: &std::path::Path, cols: u16, rows: u16, cell_px: (u32, u32), integration: bool, command: Option<&str>) -> anyhow::Result<(OwnedFd, nix::unistd::Pid, Option<String>)> {
+    let ws = nix::pty::Winsize {
         ws_row: rows,
         ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
+        ws_xpixel: (cols as u32 * cell_px.0).min(u16::MAX as u32) as u16,
+        ws_ypixel: (rows as u32 * cell_px.1).min(u16::MAX as u32) as u16,
     };
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
-    // Build everything the child needs before forking (no allocation after fork).
     let prog = std::ffi::CString::new(shell.clone())?;
     let base = std::path::Path::new(&shell).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "sh".into());
     let argv = match command {
@@ -486,17 +766,30 @@ fn spawn_shell(cwd: &std::path::Path, cols: u16, rows: u16, integration: bool, c
         env.push(std::ffi::CString::new(format!("ZDOTDIR={}", dir.join("zsh").display()))?);
         env.push(std::ffi::CString::new(format!("SERPIS_SHELL_DIR={}", dir.display()))?);
     }
-    // SAFETY: the child only calls async-signal-safe functions (chdir, execve, _exit).
-    match unsafe { forkpty(&ws, None)? } {
-        ForkptyResult::Child => {
-            unsafe {
-                nix::libc::chdir(cwd_c.as_ptr());
-            }
-            let _ = nix::unistd::execve(&prog, &argv, &env);
-            unsafe { nix::libc::_exit(127) }
-        }
-        ForkptyResult::Parent { child, master } => Ok((master, child, command.is_none().then_some(base))),
+    let (master, child) = spawn_on_pty(&ws, &prog, &argv, &env, &cwd_c)?;
+    Ok((master, child, command.is_none().then_some(base)))
+}
+
+/// Estimate initial `(cols, rows, cell, cell_px)` from the focused window's last rect so the
+/// shell starts at the exact right size and avoids an immediate frame-1 resize + SIGWINCH.
+fn initial_geometry(ed: &Editor) -> (u16, u16, Vec2, (u32, u32)) {
+    let font = FontId::monospace(ed.theme.mono_size);
+    let ppp = ed.ctx.pixels_per_point();
+    let (cw, ch) = ed.ctx.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+    let cell = if cw > 1.0 && ch > 1.0 { Vec2::new(cw, ch) } else { Vec2::new(8.0, 16.0) };
+    let px = ((cell.x * ppp).round().max(1.0) as u32, (cell.y * ppp).round().max(1.0) as u32);
+    let Some(rect) = ed.windows.get(ed.focused).map(|w| w.rect).filter(|r| r.is_positive()) else {
+        return (100, 30, cell, px);
+    };
+    let header_h = (30.0 * 1.2 * ed.theme.ui_scale()).round();
+    let body_w = (rect.width() - 2.0).max(0.0);
+    let body_h = (rect.height() - header_h - 2.0).max(0.0);
+    if body_w < 2.0 * PAD + cell.x || body_h < 2.0 * PAD + cell.y {
+        return (100, 30, cell, px);
     }
+    let cols = (((body_w - 2.0 * PAD) / cell.x).floor() as u16).max(2);
+    let rows = (((body_h - 2.0 * PAD) / cell.y).floor() as u16).max(2);
+    (cols, rows, cell, px)
 }
 
 impl TerminalBuffer {
@@ -504,16 +797,17 @@ impl TerminalBuffer {
     /// one), or the terminal `params.terminal` running there already. `params.command` runs
     /// that (in the shell, on this machine, as a child of the window) instead, and ends with it.
     pub fn new(ed: &mut Editor, params: &serde_json::Value) -> anyhow::Result<Self> {
-        let (cols, rows) = (100u16, 30u16);
+        let (cols, rows, cell, cell_px) = initial_geometry(ed);
         let integration = ed.var("terminal-shell-integration").and_then(serde_json::Value::as_bool).unwrap_or(true);
         let machine = params.get("machine").and_then(serde_json::Value::as_str).map(str::to_string);
         let attach = params.get("terminal").and_then(serde_json::Value::as_str).map(str::to_string);
         let persistent = ed.var("terminal-persistent").and_then(serde_json::Value::as_bool).unwrap_or(false);
-        let (tx, rx) = mpsc::channel();
         let remote_cwd = params.get("cwd").and_then(serde_json::Value::as_str).filter(|_| machine.as_deref().is_some_and(|m| m != crate::remote::LOCAL)).map(str::to_string);
         let cwd = params.get("cwd").and_then(serde_json::Value::as_str).map(crate::expand_home).filter(|d| d.is_dir()).unwrap_or_else(|| ed.cwd.clone());
         let command = params.get("command").and_then(serde_json::Value::as_str).map(str::to_string);
-        let (io, sink) = if command.is_none() && (machine.is_some() || attach.is_some() || persistent) {
+        let repaint_queued = Arc::new(AtomicBool::new(false));
+        let (io, sink, rx) = if command.is_none() && (machine.is_some() || attach.is_some() || persistent) {
+            let (tx, rx) = mpsc::channel();
             let machine = machine.unwrap_or_else(|| crate::remote::LOCAL.to_string());
             let open = match attach {
                 Some(name) => crate::terminals::Open::Attach { name },
@@ -521,17 +815,30 @@ impl TerminalBuffer {
             };
             let link = crate::terminals::Link::open(ed, &machine, open, (cols, rows), tx);
             let sink = Sink::Node(link.input());
-            (Io::Node(Box::new(link)), sink)
+            (Io::Node(Box::new(link)), sink, rx)
         } else {
-            Self::spawn_child(ed, &cwd, cols, rows, integration, command.as_deref(), tx)?
+            let (tx, rx) = mpsc::sync_channel(1024);
+            let (io, sink) = Self::spawn_child(ed, &cwd, cols, rows, cell_px, integration, command.as_deref(), tx, repaint_queued.clone())?;
+            (io, sink, rx)
         };
         let cwd = remote_cwd.map(std::path::PathBuf::from).unwrap_or(cwd);
-        Self::with_io(ed, io, sink, rx, cwd, cols, rows)
+        Self::with_io(ed, io, sink, rx, repaint_queued, cwd, cols, rows, cell, cell_px)
     }
 
     /// A shell as a child of this window, read on a thread of its own.
-    fn spawn_child(ed: &mut Editor, cwd: &std::path::Path, cols: u16, rows: u16, integration: bool, command: Option<&str>, tx: mpsc::Sender<PtyMsg>) -> anyhow::Result<(Io, Sink)> {
-        let (master, child, shell) = spawn_shell(cwd, cols, rows, integration, command)?;
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_child(
+        ed: &mut Editor,
+        cwd: &std::path::Path,
+        cols: u16,
+        rows: u16,
+        cell_px: (u32, u32),
+        integration: bool,
+        command: Option<&str>,
+        tx: mpsc::SyncSender<PtyMsg>,
+        repaint_queued: Arc<AtomicBool>,
+    ) -> anyhow::Result<(Io, Sink)> {
+        let (master, child, shell) = spawn_shell(cwd, cols, rows, cell_px, integration, command)?;
         let master = Arc::new(master);
         let reader = nix::unistd::dup(master.as_raw_fd())?;
         let repaint = ed.main_sender();
@@ -544,7 +851,9 @@ impl TerminalBuffer {
                         if tx.send(PtyMsg::Data(buf[..n].to_vec())).is_err() {
                             break;
                         }
-                        repaint.repaint();
+                        if !repaint_queued.swap(true, Ordering::AcqRel) {
+                            repaint.repaint();
+                        }
                     }
                     Err(nix::errno::Errno::EINTR) => continue,
                     Err(_) => break,
@@ -554,7 +863,48 @@ impl TerminalBuffer {
             let _ = tx.send(PtyMsg::Exit);
             repaint.repaint();
         })?;
-        Ok((Io::Pty { master: master.clone(), child, shell }, Sink::Fd(master)))
+        let fg_watch = {
+            let dirty = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let last_input_ms = Arc::new(AtomicU64::new(0));
+            let started = Instant::now();
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let master_weak = Arc::downgrade(&master);
+            let repaint = ed.main_sender();
+            let (d2, s2, l2, n2) = (dirty.clone(), stop.clone(), last_input_ms.clone(), notify.clone());
+            ed.rt.spawn(async move {
+                let mut last_pg: Option<i32> = None;
+                loop {
+                    if s2.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Some(m) = master_weak.upgrade() else { break };
+                    let pg = nix::unistd::tcgetpgrp(m.as_ref()).ok().map(nix::unistd::Pid::as_raw);
+                    drop(m);
+                    if last_pg != pg {
+                        if last_pg.is_some() {
+                            d2.store(true, Ordering::Release);
+                            repaint.repaint();
+                        }
+                        last_pg = pg;
+                    }
+                    let running_fg = pg.is_some_and(|p| p != child.as_raw());
+                    let now_ms = started.elapsed().as_millis() as u64 + 1;
+                    let last = l2.load(Ordering::Relaxed);
+                    let recent_input = last != 0 && now_ms.saturating_sub(last) < 2000;
+                    if running_fg || recent_input {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+                            _ = n2.notified() => {}
+                        }
+                    } else {
+                        n2.notified().await;
+                    }
+                }
+            });
+            Some(FgWatch { dirty, stop, last_input_ms, started, notify })
+        };
+        Ok((Io::Pty { master: master.clone(), child, shell, fg_watch }, Sink::Fd(master)))
     }
 
     fn effects(&self) -> &TermEffects {
@@ -565,11 +915,12 @@ impl TerminalBuffer {
         self.term.effect_handler_mut::<TermEffects>().expect("TermEffects registered")
     }
 
-    fn with_io(ed: &mut Editor, io: Io, sink: Sink, rx: mpsc::Receiver<PtyMsg>, cwd: std::path::PathBuf, cols: u16, rows: u16) -> anyhow::Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn with_io(ed: &mut Editor, io: Io, sink: Sink, rx: mpsc::Receiver<PtyMsg>, repaint_queued: Arc<AtomicBool>, cwd: std::path::PathBuf, cols: u16, rows: u16, cell: Vec2, cell_px: (u32, u32)) -> anyhow::Result<Self> {
         // Must install the global PNG decoder before the first libghostty-vt call freezes `sys::GATE`.
         super::term_images::init();
         let mut term = Terminal::new(cols, rows).map_err(|e| anyhow::anyhow!("libghostty: {e:?}"))?;
-        let _ = term.resize(cols, rows, 8, 16);
+        let _ = term.resize(cols, rows, cell_px.0, cell_px.1);
         term.set_scrollback_max_lines(Some(SCROLLBACK_LINES)).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let _ = term.set_terminfo_name(TERM);
         // Images (Kitty graphics protocol), sent inline, from files or from shared memory as
@@ -585,7 +936,7 @@ impl TerminalBuffer {
             sink: sink.clone(),
             cols,
             rows,
-            cell_px: (8, 16),
+            cell_px,
             dark_theme: ed.theme.dark,
             clipboard_write_allowed: ed.var("terminal-clipboard-write").and_then(serde_json::Value::as_bool).unwrap_or(true),
             render_held: false,
@@ -595,6 +946,7 @@ impl TerminalBuffer {
         register_term_effects(&mut term, effects)?;
         let mut mouse_enc = gmouse::Encoder::new().map_err(|e| anyhow::anyhow!("{e:?}"))?;
         mouse_enc.set_track_last_cell(true);
+        let prompt_pat = ed.var_str("terminal-prompt-regexp").unwrap_or_else(|| DEFAULT_PROMPT_REGEXP.into());
         Ok(TerminalBuffer {
             term,
             render: RenderState::new().map_err(|e| anyhow::anyhow!("{e:?}"))?,
@@ -607,9 +959,12 @@ impl TerminalBuffer {
             io,
             sink,
             rx,
+            repaint_queued,
+            typed_this_frame: false,
             images: Default::default(),
             anim_clock: Instant::now(),
-            cell: Vec2::new(8.0, 16.0),
+            cell,
+            cell_metrics_key: None,
             cols,
             rows,
             exited: false,
@@ -628,6 +983,7 @@ impl TerminalBuffer {
             render_cache_key: None,
             render_rows: HashMap::new(),
             cached_frame: CachedFrame::default(),
+            ascii_atlas: None,
             output_gen: 0,
             origin: Pos2::ZERO,
             out: Vec::new(),
@@ -635,7 +991,7 @@ impl TerminalBuffer {
             cwd,
             theme_gen: None,
             exit_seen: false,
-            prompt_re: regex::Regex::new(&ed.var_str("terminal-prompt-regexp").unwrap_or_else(|| DEFAULT_PROMPT_REGEXP.into())).ok(),
+            prompt_re: compile_prompt_re(&prompt_pat),
             seen_prompt: false,
             last_feed: Instant::now(),
             insert_move: None,
@@ -670,6 +1026,9 @@ impl TerminalBuffer {
         if !self.exited {
             self.mouse_sel.set(None);
             self.last_input.set(Some(Instant::now()));
+            if let Io::Pty { fg_watch: Some(w), .. } = &self.io {
+                w.note_input();
+            }
             self.sink.write(data);
         }
     }
@@ -1236,25 +1595,53 @@ impl TerminalBuffer {
         }
     }
 
-    /// Drain all queued PTY output in one pass, invalidating the text row cache once at the end.
-    fn drain_rx(&mut self) -> bool {
+    /// Drain queued PTY output up to `budget`, returning `(got_output, more_pending)`.
+    /// Invalidates the text row cache once at the end.
+    fn drain_rx_budgeted(&mut self, budget: Option<Duration>) -> (bool, bool) {
+        self.repaint_queued.store(false, Ordering::Release);
         let mut got = false;
+        let mut more = false;
+        let mut chunks = 0usize;
+        let mut started: Option<Instant> = None;
         while let Ok(msg) = self.rx.try_recv() {
-            got |= self.take_batched(msg);
-        }
-        if got {
-            self.invalidate_rows(false);
-            if let Ok(t) = self.term.title() {
-                self.title = String::from_utf8_lossy(t).into_owned();
+            if self.take_batched(msg) {
+                got = true;
+                chunks += 1;
+                if let Some(limit) = budget {
+                    let s = *started.get_or_insert_with(Instant::now);
+                    if chunks >= 8 && s.elapsed() >= limit {
+                        more = true;
+                        break;
+                    }
+                }
             }
         }
-        got
+        if got {
+            self.finish_drain();
+        }
+        (got, more)
+    }
+
+    fn finish_drain(&mut self) {
+        self.typed_this_frame = false;
+        let now = Instant::now();
+        let echo = self.last_input.get().is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(300));
+        if !echo {
+            self.last_output = Some(now);
+        }
+        self.seen_prompt |= self.term.is_cursor_at_prompt().unwrap_or(false);
+        self.last_feed = now;
+        self.invalidate_rows(false);
+        if let Ok(t) = self.term.title() {
+            self.title = String::from_utf8_lossy(t).into_owned();
+        }
     }
 
     fn take_batched(&mut self, msg: PtyMsg) -> bool {
         match msg {
             PtyMsg::Data(d) => {
-                self.feed_raw(&d);
+                self.term.vt_write(&d);
+                self.output_gen += 1;
                 return true;
             }
             PtyMsg::Exit => self.exit_seen = true,
@@ -1269,14 +1656,28 @@ impl TerminalBuffer {
 
     fn feed_raw(&mut self, data: &[u8]) {
         // Output right after a key is mostly its echo, not the program working.
-        let echo = self.last_input.get().is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+        let now = Instant::now();
+        let echo = self.last_input.get().is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(300));
         if !echo {
-            self.last_output = Some(Instant::now());
+            self.last_output = Some(now);
         }
         self.term.vt_write(data);
         self.seen_prompt |= self.term.is_cursor_at_prompt().unwrap_or(false);
-        self.last_feed = Instant::now();
+        self.last_feed = now;
         self.output_gen += 1;
+    }
+
+    /// Read the single character at grid position `p` directly via libghostty without building
+    /// `RowText` for the entire row.
+    fn cell_char(&self, p: Pos) -> Option<char> {
+        let mut buf = ['\0'; 16];
+        let r = self.term.grid_ref(Self::point(p)).ok()?;
+        let n = r.graphemes(&mut buf).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let c = buf[0];
+        (!c.is_whitespace() && c != '\n').then_some(c)
     }
 
     fn feed(&mut self, data: &[u8]) {
@@ -1494,7 +1895,7 @@ impl TerminalBuffer {
             self.fg_agent && self.term.is_cursor_visible().unwrap_or(false)
         } else {
             match &self.io {
-                Io::Pty { master, child, shell: Some(shell) } => {
+                Io::Pty { master, child, shell: Some(shell), .. } => {
                     nix::unistd::tcgetpgrp(master.as_ref()).is_ok_and(|pg| pg == *child)
                         && (marked || !self.seen_prompt)
                         && process_name(child.as_raw()).is_some_and(|name| name.trim_start_matches('-') == shell)
@@ -2079,6 +2480,10 @@ fn paint_decoration(painter: &egui::Painter, r: Rect, kind: DecoKind, color: Col
             let y = r.top() + 0.5;
             painter.line_segment([egui::pos2(r.left(), y), egui::pos2(r.right(), y)], stroke);
         }
+        DecoKind::Strikethrough => {
+            let y = r.center().y;
+            painter.line_segment([egui::pos2(r.left(), y), egui::pos2(r.right(), y)], stroke);
+        }
     }
 }
 
@@ -2257,6 +2662,8 @@ fn text_format(font: &FontId, bold_weight: f32, style: RunStyle) -> TextFormat {
 }
 
 /// Build one shaped, run-merged row from libghostty's render snapshot.
+/// Printable ASCII cells are stored directly for batched atlas-quad rendering, bypassing
+/// `LayoutJob` / HarfBuzz shaping completely.
 #[allow(clippy::too_many_arguments)]
 fn build_cached_row(
     cells_it: &mut CellIterator<'static>,
@@ -2271,30 +2678,11 @@ fn build_cached_row(
 ) -> CachedRow {
     let mut out = CachedRow::default();
     let Ok(mut cell_iter) = cells_it.update(row) else { return out };
-    let mut text = String::new();
-    let mut run_buf = String::new();
-    let mut run_style: Option<RunStyle> = None;
-    let mut run_start_x = 0.0f32;
-    let mut job = LayoutJob::default();
+    let mut text = String::with_capacity(16);
     let mut raw_icons: Vec<(u16, char, Color32)> = Vec::new();
     let mut blank: Vec<bool> = Vec::new();
     let mut col: u16 = 0;
 
-    let flush_span = |job: &mut LayoutJob, buf: &mut String, cur: &mut Option<RunStyle>| {
-        if !buf.is_empty()
-            && let Some(st) = cur.take()
-        {
-            job.append(buf, 0.0, text_format(font, bold_weight, st));
-            buf.clear();
-        }
-    };
-    let flush_job = |job: &mut LayoutJob, start_x: f32, buf: &mut String, cur: &mut Option<RunStyle>, galleys: &mut Vec<(f32, Arc<egui::Galley>, Color32)>| {
-        flush_span(job, buf, cur);
-        if !job.text.is_empty() {
-            let g = painter.layout_job(std::mem::take(job));
-            galleys.push((start_x, g, default_fg));
-        }
-    };
     let push_deco = |decos: &mut Vec<(u16, u16, DecoKind, Color32)>, col: u16, kind: DecoKind, color: Color32| {
         if let Some(last) = decos.last_mut()
             && last.0 + last.1 == col
@@ -2308,13 +2696,11 @@ fn build_cached_row(
     };
 
     while let Some(gc) = cell_iter.next() {
-        let x_off = col as f32 * cell.x;
         let n = gc.graphemes_len().unwrap_or(0);
         let mut fg = gc.fg_color().ok().flatten().map(rgb).unwrap_or(default_fg);
         let mut cbg = gc.bg_color().ok().flatten().map(rgb);
         let mut bold = false;
         let mut italic = false;
-        let mut strikethrough = false;
         let mut invisible = false;
         if gc.has_styling().unwrap_or(false)
             && let Ok(s) = gc.style()
@@ -2329,7 +2715,6 @@ fn build_cached_row(
             }
             bold = s.bold;
             italic = s.italic;
-            strikethrough = s.strikethrough;
             invisible = s.invisible;
             if s.underline != Underline::None {
                 let kind = match s.underline {
@@ -2345,6 +2730,9 @@ fn build_cached_row(
             if s.overline {
                 push_deco(&mut out.decorations, col, DecoKind::Overline, fg);
             }
+            if s.strikethrough {
+                push_deco(&mut out.decorations, col, DecoKind::Strikethrough, fg);
+            }
         }
         if let Some(b) = cbg {
             if let Some(last) = out.bgs.last_mut()
@@ -2358,12 +2746,24 @@ fn build_cached_row(
         }
         if n > 0 {
             let _ = gc.graphemes_utf8(&mut text);
+        } else {
+            text.clear();
         }
-        blank.push(n == 0 || invisible || text.trim().is_empty());
+        let is_blank = n == 0 || invisible || (text.len() == 1 && text.as_bytes()[0] == b' ') || text.trim().is_empty();
+        blank.push(is_blank);
         if n > 0 && !invisible {
+            if text.len() == 1 {
+                let b = text.as_bytes()[0];
+                if (0x21..=0x7E).contains(&b) {
+                    let style = u8::from(bold) | (u8::from(italic) << 1);
+                    out.ascii.push(AsciiCell { col, glyph: b - 0x21, style, fg });
+                    out.ascii_styles |= 1 << style;
+                }
+                col += 1;
+                continue;
+            }
             // Kitty virtual image placeholder cells are rendered via RenderState's image list.
             if text.starts_with(super::term_images::PLACEHOLDER) {
-                flush_job(&mut job, run_start_x, &mut run_buf, &mut run_style, &mut out.galleys);
                 col += 1;
                 continue;
             }
@@ -2372,41 +2772,25 @@ fn build_cached_row(
             let mut chars = text.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
                 if is_geom_glyph(ch) {
-                    flush_job(&mut job, run_start_x, &mut run_buf, &mut run_style, &mut out.galleys);
                     out.geom.push((col, ch, fg));
                     col += 1;
                     continue;
                 }
                 if super::term_glyphs::is_icon(ch) {
-                    flush_job(&mut job, run_start_x, &mut run_buf, &mut run_style, &mut out.galleys);
                     raw_icons.push((col, ch, fg));
                     col += 1;
                     continue;
                 }
             }
-            let st = RunStyle { fg, bold, italic, strikethrough };
-            if text.is_ascii() && text.len() == 1 {
-                if job.text.is_empty() && run_buf.is_empty() {
-                    run_start_x = x_off;
-                }
-                if run_style != Some(st) {
-                    flush_span(&mut job, &mut run_buf, &mut run_style);
-                    run_style = Some(st);
-                }
-                run_buf.push_str(&text);
-            } else {
-                // Wide or complex graphemes are placed at their exact cell.
-                flush_job(&mut job, run_start_x, &mut run_buf, &mut run_style, &mut out.galleys);
-                let mut single = LayoutJob::default();
-                single.append(&text, 0.0, text_format(font, bold_weight, st));
-                out.galleys.push((x_off, painter.layout_job(single), fg));
-            }
-        } else {
-            flush_job(&mut job, run_start_x, &mut run_buf, &mut run_style, &mut out.galleys);
+            // Wide or complex graphemes are placed at their exact cell.
+            let x_off = col as f32 * cell.x;
+            let st = RunStyle { fg, bold, italic, strikethrough: false };
+            let mut single = LayoutJob::default();
+            single.append(&text, 0.0, text_format(font, bold_weight, st));
+            out.galleys.push((x_off, painter.layout_job(single), fg));
         }
         col += 1;
     }
-    flush_job(&mut job, run_start_x, &mut run_buf, &mut run_style, &mut out.galleys);
     for (c, ch, color) in raw_icons {
         let span = if blank.get(c as usize + 1).copied().unwrap_or(false) { 2 } else { 1 };
         out.icons.push((c, ch, span, color));
@@ -2500,6 +2884,28 @@ impl TerminalBuffer {
             }
         }
 
+        let (font_tex_size, fill_ratio) = ui.fonts_mut(|f| (f.font_image_resolution(), f.font_atlas_fill_ratio()));
+        let atlas_key = AsciiAtlasKey {
+            font_size_bits: font.size.to_bits(),
+            bold_weight_bits: theme.bold_weight.to_bits(),
+            font_epoch: theme.font_epoch,
+            ppp_bits: ppp.to_bits(),
+        };
+        let atlas_reset = match &mut self.ascii_atlas {
+            Some(a) if a.key == atlas_key && fill_ratio >= a.last_fill_ratio => {
+                a.last_fill_ratio = fill_ratio;
+                false
+            }
+            _ => {
+                self.ascii_atlas = Some(AsciiAtlas::new(atlas_key, fill_ratio));
+                true
+            }
+        };
+        if atlas_reset {
+            self.render_rows.clear();
+            self.render_cache_key = None;
+        }
+
         if !use_held {
             if let Ok(mut gfx) = self.term.kitty_graphics()
                 && gfx.generation().unwrap_or(0) != 0
@@ -2512,10 +2918,30 @@ impl TerminalBuffer {
             }
             let Ok(snapshot) = self.render.update(&self.term) else { return };
             self.images.sync(&snapshot, &self.term, ui.ctx());
+            let dirty = snapshot.dirty().unwrap_or(Dirty::Full);
             let colors = snapshot.colors().ok();
             let default_bg = colors.as_ref().map(|c| rgb(c.background)).unwrap_or(theme.bg);
             let default_fg = colors.as_ref().map(|c| rgb(c.foreground)).unwrap_or(theme.fg);
             let pal = colors.as_ref().map(|c| &c.palette);
+            let prev_key = self.render_cache_key;
+            let base_unchanged = prev_key.is_some_and(|k| {
+                k.cols == self.cols
+                    && k.rows == self.rows
+                    && k.font_size_bits == font.size.to_bits()
+                    && k.bold_weight_bits == theme.bold_weight.to_bits()
+                    && k.font_epoch == theme.font_epoch
+                    && k.cell_x_bits == cell.x.to_bits()
+                    && k.cell_y_bits == cell.y.to_bits()
+                    && k.ppp_bits == ppp.to_bits()
+                    && k.default_bg == default_bg
+                    && k.default_fg == default_fg
+            });
+            // Skip hashing the 256-entry palette on completely clean frames.
+            let pal_hash = if dirty == Dirty::Clean && base_unchanged && !self.cached_frame.rows.is_empty() {
+                prev_key.unwrap().palette_hash
+            } else {
+                pal.map_or(0, palette_hash)
+            };
             let key = RenderCacheKey {
                 cols: self.cols,
                 rows: self.rows,
@@ -2527,14 +2953,13 @@ impl TerminalBuffer {
                 ppp_bits: ppp.to_bits(),
                 default_bg,
                 default_fg,
-                palette_hash: pal.map_or(0, palette_hash),
+                palette_hash: pal_hash,
             };
-            let key_changed = self.render_cache_key != Some(key);
+            let key_changed = prev_key != Some(key);
             if key_changed {
                 self.render_rows.clear();
                 self.render_cache_key = Some(key);
             }
-            let dirty = snapshot.dirty().unwrap_or(Dirty::Full);
             if key_changed || dirty != Dirty::Clean || self.cached_frame.rows.is_empty() {
                 if let Ok(mut row_iter) = self.rows_it.update(&snapshot) {
                     self.cached_frame.rows.clear();
@@ -2558,7 +2983,7 @@ impl TerminalBuffer {
                         self.cached_frame.rows.push(id);
                     }
                     if self.render_rows.len() > self.cached_frame.rows.len() + 64 {
-                        let keep = &self.cached_frame.rows;
+                        let keep: HashSet<RowId> = self.cached_frame.rows.iter().copied().collect();
                         self.render_rows.retain(|id, _| keep.contains(id));
                     }
                 }
@@ -2588,8 +3013,9 @@ impl TerminalBuffer {
         self.images.begin();
         self.images.paint(ImageLayer::BelowBackground, &painter, &image_grid);
 
-        // Pass 1: merged cell backgrounds and selection highlights (under text so overhanging glyphs stay intact).
+        // Pass 1: merged cell backgrounds and selection highlights in a single batched mesh.
         let cols = self.cols as usize;
+        let mut bg_mesh = egui::Mesh::default();
         for (vp_y, id) in self.cached_frame.rows.iter().enumerate() {
             let y = origin.y + vp_y as f32 * cell.y;
             if let Some(row) = self.render_rows.get(id) {
@@ -2598,7 +3024,7 @@ impl TerminalBuffer {
                         egui::pos2(origin.x + c as f32 * cell.x, y),
                         egui::vec2(count as f32 * cell.x, cell.y),
                     );
-                    painter.rect_filled(r, 0.0, b);
+                    bg_mesh.add_colored_rect(r, b);
                 }
             }
             if let Some((a, b)) = sel {
@@ -2611,17 +3037,89 @@ impl TerminalBuffer {
                             egui::pos2(origin.x + c0 as f32 * cell.x, y),
                             egui::vec2((c1 - c0 + 1) as f32 * cell.x, cell.y),
                         );
-                        painter.rect_filled(r, 0.0, theme.selection);
+                        bg_mesh.add_colored_rect(r, theme.selection);
                     }
                 }
             }
         }
+        if !bg_mesh.indices.is_empty() {
+            painter.add(egui::Shape::mesh(bg_mesh));
+        }
         self.images.paint(ImageLayer::BelowText, &painter, &image_grid);
 
-        // Pass 2: shaped text runs, geometric glyphs, icons and decorations.
+        // Pass 2: batched ASCII atlas quads + non-ASCII galleys, geometric glyphs and icons.
+        let mut needed_styles = 0u8;
+        let mut total_ascii = 0usize;
+        for id in &self.cached_frame.rows {
+            if let Some(row) = self.render_rows.get(id) {
+                needed_styles |= row.ascii_styles;
+                total_ascii += row.ascii.len();
+            }
+        }
         let mut glyphs: Vec<egui::Shape> = Vec::new();
+        if total_ascii > 0 {
+            let atlas = self.ascii_atlas.as_mut().unwrap();
+            for st in 0u8..4u8 {
+                if (needed_styles & (1 << st)) != 0 {
+                    atlas.ensure_variant(st, &painter, &font, theme.bold_weight);
+                }
+            }
+            // Refresh atlas size in case `ensure_variant` just grew the font texture atlas.
+            let tex_size = if needed_styles != 0 {
+                ui.fonts_mut(|f| f.font_image_resolution())
+            } else {
+                font_tex_size
+            };
+            let uv_norm = Vec2::new(1.0 / tex_size[0].max(1) as f32, 1.0 / tex_size[1].max(1) as f32);
+            let mut text_mesh = egui::Mesh::default();
+            text_mesh.vertices.reserve(total_ascii * 4);
+            text_mesh.indices.reserve(total_ascii * 6);
+            let atlas = self.ascii_atlas.as_ref().unwrap();
+            let snap = |v: f32| (v * ppp).round() / ppp;
+            for (vp_y, id) in self.cached_frame.rows.iter().enumerate() {
+                let Some(row) = self.render_rows.get(id) else { continue };
+                if row.ascii.is_empty() {
+                    continue;
+                }
+                let row_y = snap(origin.y + vp_y as f32 * cell.y);
+                for ac in &row.ascii {
+                    let cell_pos = egui::pos2(snap(origin.x + ac.col as f32 * cell.x), row_y);
+                    if let Some(table) = atlas.variants[(ac.style & 3) as usize].as_deref()
+                        && let Some(ag) = table[ac.glyph as usize]
+                    {
+                        let base = text_mesh.vertices.len() as u32;
+                        for (off, uv) in ag.verts {
+                            text_mesh.vertices.push(egui::epaint::Vertex {
+                                pos: cell_pos + off,
+                                uv: egui::pos2(uv.x * uv_norm.x, uv.y * uv_norm.y),
+                                color: ac.fg,
+                            });
+                        }
+                        text_mesh.indices.extend_from_slice(&[
+                            base + ag.indices[0] as u32,
+                            base + ag.indices[1] as u32,
+                            base + ag.indices[2] as u32,
+                            base + ag.indices[3] as u32,
+                            base + ag.indices[4] as u32,
+                            base + ag.indices[5] as u32,
+                        ]);
+                    } else {
+                        let ch = (ac.glyph + 0x21) as char;
+                        let g = painter.layout_no_wrap(ch.to_string(), font.clone(), ac.fg);
+                        glyphs.push(egui::Shape::galley(cell_pos, g, ac.fg));
+                    }
+                }
+            }
+            if !text_mesh.indices.is_empty() {
+                painter.add(egui::Shape::mesh(text_mesh));
+            }
+        }
+        let mut geom_mesh = egui::Mesh::default();
         for (vp_y, id) in self.cached_frame.rows.iter().enumerate() {
             let Some(row) = self.render_rows.get(id) else { continue };
+            if row.galleys.is_empty() && row.geom.is_empty() && row.icons.is_empty() {
+                continue;
+            }
             let y = origin.y + vp_y as f32 * cell.y;
             for (x_off, galley, color) in &row.galleys {
                 glyphs.push(egui::Shape::galley(egui::pos2(origin.x + x_off, y), galley.clone(), *color));
@@ -2629,7 +3127,7 @@ impl TerminalBuffer {
             for &(c, ch, color) in &row.geom {
                 let cell_rect = Rect::from_min_size(egui::pos2(origin.x + c as f32 * cell.x, y), cell);
                 if !super::term_glyphs::powerline(ch, cell_rect, color, &mut glyphs)
-                    && !super::term_glyphs::block_or_box(ch, cell_rect, ppp, color, &mut glyphs)
+                    && !super::term_glyphs::block_or_box_into(ch, cell_rect, ppp, color, &mut geom_mesh, &mut glyphs)
                 {
                     let g = painter.layout_no_wrap(ch.to_string(), font.clone(), color);
                     glyphs.push(egui::Shape::galley(cell_rect.min, g, color));
@@ -2643,7 +3141,12 @@ impl TerminalBuffer {
                 }
             }
         }
-        painter.extend(glyphs);
+        if !geom_mesh.indices.is_empty() {
+            painter.add(egui::Shape::mesh(geom_mesh));
+        }
+        if !glyphs.is_empty() {
+            painter.extend(glyphs);
+        }
         for (vp_y, id) in self.cached_frame.rows.iter().enumerate() {
             let Some(row) = self.render_rows.get(id) else { continue };
             if row.decorations.is_empty() {
@@ -2660,7 +3163,6 @@ impl TerminalBuffer {
         }
         self.images.paint(ImageLayer::AboveText, &painter, &image_grid);
 
-        let cursor_char = |p: Pos| self.char_at(p).filter(|c| !c.is_whitespace() && *c != '\n');
         let drawn_cursor_rect = |r: Rect, shape: CursorShape| match shape {
             CursorShape::Bar => Rect::from_min_size(r.min, egui::vec2(2.0, r.height())),
             CursorShape::Underline => Rect::from_min_max(egui::pos2(r.min.x, r.max.y - 2.0), r.max),
@@ -2677,8 +3179,8 @@ impl TerminalBuffer {
                 Some(s) if !program_cursor => s,
                 _ => program,
             };
-            let p = Pos::new(top + cy as usize, cx as usize);
-            paint_cursor(&painter, r, shape, color, cursor_char(self.to_text(p)), &font, default_bg);
+            let ch = (shape == CursorShape::Block).then(|| self.cell_char(Pos::new(top + cy as usize, cx as usize))).flatten();
+            paint_cursor(&painter, r, shape, color, ch, &font, default_bg);
             if focused {
                 let clipped = drawn_cursor_rect(r, shape).intersect(painter.clip_rect());
                 if clipped.is_positive() {
@@ -2696,7 +3198,8 @@ impl TerminalBuffer {
                     cell,
                 );
                 let shape = if focused { vim_shape.unwrap_or(CursorShape::Block) } else { CursorShape::Hollow };
-                paint_cursor(&painter, r, shape, theme.cursor, cursor_char(self.cursor), &font, default_bg);
+                let ch = (shape == CursorShape::Block).then(|| self.char_at(self.cursor).filter(|c| !c.is_whitespace() && *c != '\n')).flatten();
+                paint_cursor(&painter, r, shape, theme.cursor, ch, &font, default_bg);
                 if focused {
                     let clipped = drawn_cursor_rect(r, shape).intersect(painter.clip_rect());
                     if clipped.is_positive() {
@@ -2762,7 +3265,10 @@ impl Buffer for TerminalBuffer {
     }
 
     fn poll(&mut self, ed: &mut Editor) {
-        self.drain_rx();
+        let (got_output, more_pending) = self.drain_rx_budgeted(Some(Duration::from_millis(20)));
+        if more_pending {
+            ed.ctx.request_repaint();
+        }
         if !self.effects().pending_notifications.is_empty() {
             let notes: Vec<_> = self.effects_mut().pending_notifications.drain(..).collect();
             if ed.var_bool("notify") && ed.var_bool("notify-terminals") {
@@ -2788,7 +3294,10 @@ impl Buffer for TerminalBuffer {
         }
         if self.exit_seen && !self.exited {
             self.exited = true;
-            if let Io::Pty { child, .. } = &self.io {
+            if let Io::Pty { child, fg_watch, .. } = &self.io {
+                if let Some(w) = fg_watch {
+                    w.shutdown();
+                }
                 let pid = *child;
                 std::thread::spawn(move || {
                     let _ = nix::sys::wait::waitpid(pid, None);
@@ -2796,20 +3305,33 @@ impl Buffer for TerminalBuffer {
             }
             ed.run_hook("terminal-exited", &serde_json::Value::Null);
         }
-        if let Io::Node(l) = &mut self.io
-            && let Some(name) = l.name()
-        {
-            l.info = crate::terminals::info(ed, &l.machine, &name);
+        let mut need_sample = self.fg_checked.is_none();
+        match &mut self.io {
+            Io::Node(l) => {
+                if let Some(name) = l.name() {
+                    let next = crate::terminals::info(ed, &l.machine, &name);
+                    if l.info.as_ref().map(|i| &i.foreground) != next.as_ref().map(|i| &i.foreground) {
+                        need_sample = true;
+                    }
+                    l.info = next;
+                }
+            }
+            Io::Pty { fg_watch, .. } => {
+                if fg_watch.as_ref().is_some_and(|w| w.dirty.swap(false, Ordering::AcqRel)) {
+                    need_sample = true;
+                } else if got_output && self.fg_checked.is_none_or(|t| t.elapsed() >= Duration::from_millis(400)) {
+                    need_sample = true;
+                }
+            }
         }
-        let fg_interval = Duration::from_millis(400);
-        if self.fg_checked.is_none_or(|t| t.elapsed() >= fg_interval) {
+        if need_sample {
             self.sample_foreground(ed);
-        }
-        // Keep sampling while a foreground program is running (to notice silent exit) or right
-        // after input (to notice silent commands like `sleep` starting); stay silent when idle.
-        if !self.exited && (self.fg.is_some() || self.last_input.get().is_some_and(|t| t.elapsed() < Duration::from_secs(2))) {
-            let left = self.fg_checked.map_or(fg_interval, |t| fg_interval.saturating_sub(t.elapsed())).max(Duration::from_millis(50));
-            ed.ctx.request_repaint_after(left);
+        } else {
+            let re = ed.var_str("terminal-busy-title-regexp").unwrap_or_default();
+            if self.busy_title_re.as_ref().map(regex::Regex::as_str) != Some(re.as_str()) {
+                self.busy_title_re = (!re.is_empty()).then(|| regex::Regex::new(&re).ok()).flatten();
+            }
+            self.quiet_after = ed.var("terminal-quiet-seconds").and_then(serde_json::Value::as_f64).unwrap_or(1.5);
         }
         self.poll_insert_move(ed);
     }
@@ -2820,17 +3342,44 @@ impl Buffer for TerminalBuffer {
 
     fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, focused: bool, ed: &mut Editor) {
         // Catch PTY echoes that arrived between `logic()` and `ui()` so they render on this frame.
-        self.drain_rx();
+        // If a keystroke was just sent to a local terminal on this frame and the echo hasn't
+        // arrived yet, wait up to 2 ms (local shell p50 RTT is ~0.1 ms) so it renders without
+        // missing a full vsync frame.
+        let typed = std::mem::take(&mut self.typed_this_frame);
+        let (got, more) = self.drain_rx_budgeted(Some(Duration::from_millis(4)));
+        if more {
+            ui.ctx().request_repaint();
+        } else if typed && !got && !self.exited && !self.copy_mode {
+            let is_local = match &self.io {
+                Io::Pty { .. } => true,
+                Io::Node(l) => l.online && l.machine == crate::remote::LOCAL,
+            };
+            if is_local
+                && let Ok(msg) = self.rx.recv_timeout(Duration::from_millis(2))
+            {
+                let mut got_echo = self.take_batched(msg);
+                while let Ok(next) = self.rx.try_recv() {
+                    got_echo |= self.take_batched(next);
+                }
+                if got_echo {
+                    self.finish_drain();
+                }
+            }
+        }
         let cb_ok = ed.var("terminal-clipboard-write").and_then(serde_json::Value::as_bool).unwrap_or(true);
         self.effects_mut().clipboard_write_allowed = cb_ok;
 
         let theme = ed.theme.clone();
         let font = FontId::monospace(theme.mono_size);
-        let (cw, ch) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
-        self.cell = Vec2::new(cw.max(1.0), ch.max(1.0));
+        let ppp = ui.ctx().pixels_per_point();
+        let metrics_key = (theme.mono_size.to_bits(), theme.font_epoch, ppp.to_bits());
+        if self.cell_metrics_key != Some(metrics_key) {
+            let (cw, ch) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+            self.cell = Vec2::new(cw.max(1.0), ch.max(1.0));
+            self.cell_metrics_key = Some(metrics_key);
+        }
         let cols = (((rect.width() - 2.0 * PAD) / self.cell.x).floor() as u16).max(2);
         let rows = (((rect.height() - 2.0 * PAD) / self.cell.y).floor() as u16).max(2);
-        let ppp = ui.ctx().pixels_per_point();
         let px = ((self.cell.x * ppp).round() as u32, (self.cell.y * ppp).round() as u32);
         // Font size changes resize cells without changing the grid: images need the new size.
         if (cols, rows) != (self.cols, self.rows) || px != self.effects().cell_px {
@@ -2887,6 +3436,9 @@ impl Buffer for TerminalBuffer {
         }
         let action = if ed.key_repeat { key::Action::Repeat } else { key::Action::Press };
         let ok = self.encode_action(chord, None, action);
+        if ok {
+            self.typed_this_frame = true;
+        }
         self.flush_input();
         if ok && !self.term.viewport_active().unwrap_or(true) {
             let _ = self.term.scroll_viewport(ScrollViewport::Bottom);
@@ -2898,6 +3450,7 @@ impl Buffer for TerminalBuffer {
         if self.exited {
             return false;
         }
+        self.typed_this_frame = true;
         self.send_text(text);
         true
     }
@@ -3296,12 +3849,15 @@ mod tests {
             key_ev: key::Event::new().unwrap(),
             mouse_enc,
             mouse_ev: gmouse::Event::new().unwrap(),
-            io: Io::Pty { master: wr, child: nix::unistd::Pid::from_raw(1), shell: None },
+            io: Io::Pty { master: wr, child: nix::unistd::Pid::from_raw(1), shell: None, fg_watch: None },
             sink,
             rx,
+            repaint_queued: Arc::new(AtomicBool::new(false)),
+            typed_this_frame: false,
             images: Default::default(),
             anim_clock: Instant::now(),
             cell: Vec2::new(10.0, 20.0),
+            cell_metrics_key: None,
             cols: 80,
             rows: 24,
             exited: false,
@@ -3320,6 +3876,7 @@ mod tests {
             render_cache_key: None,
             render_rows: HashMap::new(),
             cached_frame: CachedFrame::default(),
+            ascii_atlas: None,
             output_gen: 0,
             origin: Pos2::ZERO,
             out: Vec::new(),
@@ -3548,5 +4105,32 @@ mod tests {
         assert!(t.program_owns_escape());
         t.term.vt_write(b"\x1b[?1000l\x1b[?1049h");
         assert!(t.program_owns_escape());
+    }
+
+    #[test]
+    fn spawn_shell_sets_controlling_tty_and_cwd() {
+        let dir = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
+        let (master, child, _) = spawn_shell(
+            &dir,
+            90,
+            25,
+            (9, 18),
+            false,
+            Some("pwd; tty; stty size"),
+        )
+        .expect("spawn_shell");
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match nix::unistd::read(master.as_raw_fd(), &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+        let _ = nix::sys::wait::waitpid(child, None);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains(dir.to_string_lossy().as_ref()), "cwd missing in output: {text:?}");
+        assert!(text.contains("/dev/pts/") || text.contains("/dev/tty"), "tty missing in output: {text:?}");
+        assert!(text.contains("25 90"), "winsize missing in output: {text:?}");
     }
 }

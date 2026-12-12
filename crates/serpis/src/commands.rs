@@ -1577,9 +1577,16 @@ fn cycle_buffer(ed: &mut Editor, d: isize) {
 }
 
 /// Command → first key sequence bound to it in any keymap (for annotations).
-pub fn all_bindings(ed: &Editor) -> std::collections::HashMap<String, String> {
-    let mut out = std::collections::HashMap::new();
+pub fn all_bindings(ed: &Editor) -> std::rc::Rc<std::collections::HashMap<String, String>> {
     let active = ed.active_keymaps();
+    let km_gen = ed.keymaps.generation;
+    if let Some((cached_gen, cached_active, cached)) = ed.bindings_cache.borrow().as_ref()
+        && *cached_gen == km_gen
+        && *cached_active == active
+    {
+        return std::rc::Rc::clone(cached);
+    }
+    let mut out = std::collections::HashMap::new();
     let mut names: Vec<&String> = ed.keymaps.maps.keys().collect();
     names.sort_by_key(|n| active.iter().position(|a| a == *n).unwrap_or(usize::MAX));
     for n in names {
@@ -1587,6 +1594,8 @@ pub fn all_bindings(ed: &Editor) -> std::collections::HashMap<String, String> {
             out.entry(c).or_insert(k);
         }
     }
+    let out = std::rc::Rc::new(out);
+    *ed.bindings_cache.borrow_mut() = Some((km_gen, active, std::rc::Rc::clone(&out)));
     out
 }
 

@@ -657,17 +657,40 @@ fn draw_window(ui: &mut egui::Ui, ed: &mut Editor, w: WindowId, rect: Rect) {
     // the outline over the content.
     let p = ui.painter();
     let rr = r as f32;
-    for (corner, dx) in [(rect.left_bottom(), 1.0f32), (rect.right_bottom(), -1.0)] {
-        let c = egui::pos2(corner.x + dx * rr, corner.y - rr);
-        let arc: Vec<Pos2> = (0..=10)
-            .map(|i| {
-                let a = i as f32 / 10.0 * std::f32::consts::FRAC_PI_2;
-                egui::pos2(c.x - dx * rr * a.cos(), c.y + rr * a.sin())
-            })
-            .collect();
-        for pair in arc.windows(2) {
-            p.add(egui::Shape::convex_polygon(vec![corner, pair[0], pair[1]], theme.bg, Stroke::NONE));
+    if rr > 0.0 {
+        // Unit quarter-circle (cos(i * pi/20), sin(i * pi/20)) for i = 0..=10.
+        const ARC: [(f32, f32); 11] = [
+            (1.0, 0.0),
+            (0.98768834, 0.15643447),
+            (0.95105652, 0.30901699),
+            (0.89100652, 0.45399050),
+            (0.80901699, 0.58778525),
+            (0.70710678, 0.70710678),
+            (0.58778525, 0.80901699),
+            (0.45399050, 0.89100652),
+            (0.30901699, 0.95105652),
+            (0.15643447, 0.98768834),
+            (0.0, 1.0),
+        ];
+        let mut mesh = egui::Mesh::default();
+        mesh.vertices.reserve(24);
+        mesh.indices.reserve(60);
+        for (corner, dx) in [(rect.left_bottom(), 1.0f32), (rect.right_bottom(), -1.0)] {
+            let c = egui::pos2(corner.x + dx * rr, corner.y - rr);
+            let base = mesh.vertices.len() as u32;
+            mesh.vertices.push(egui::epaint::Vertex { pos: corner, uv: egui::epaint::WHITE_UV, color: theme.bg });
+            for &(ca, sa) in &ARC {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: egui::pos2(c.x - dx * rr * ca, c.y + rr * sa),
+                    uv: egui::epaint::WHITE_UV,
+                    color: theme.bg,
+                });
+            }
+            for i in 0..10u32 {
+                mesh.indices.extend_from_slice(&[base, base + 1 + i, base + 2 + i]);
+            }
         }
+        p.add(egui::Shape::mesh(mesh));
     }
     p.rect_stroke(rect, r, Stroke::new(1.0, outline), StrokeKind::Inside);
     draw_flashes(ui, ed, id, body);

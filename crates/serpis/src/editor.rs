@@ -265,6 +265,10 @@ pub struct Editor {
     pub status_cache: Vec<String>,
     /// Layout seen at the end of the previous frame (for `window-layout-changed`).
     pub(crate) last_layout: Option<Value>,
+    /// Structural hash of `last_layout` to skip rebuilding its JSON tree on unchanged frames.
+    last_layout_fp: Option<u64>,
+    /// Cached `(keymaps.generation, active_keymaps, command -> key)` for `commands::all_bindings`.
+    pub(crate) bindings_cache: std::cell::RefCell<Option<(u64, Vec<String>, Rc<HashMap<String, String>>)>>,
     /// Fading highlights drawn over buffers.
     pub flashes: Vec<Flash>,
     /// User-defined palettes (`serpis.theme.define`).
@@ -382,6 +386,8 @@ impl Editor {
             header_segments: Vec::new(),
             status_cache: Vec::new(),
             last_layout: None,
+            last_layout_fp: None,
+            bindings_cache: std::cell::RefCell::new(None),
             flashes: Vec::new(),
             custom_themes: Vec::new(),
             theme_generation: 0,
@@ -1032,6 +1038,35 @@ impl Editor {
 
     /// Snapshot of the current workspace's layout (tree, sizes, buffers, focus) as plain
     /// data, so it can be kept in variables, survive config reloads and be restored later.
+    /// Fast structural hash of what `window_configuration` serializes, avoiding per-frame
+    /// `serde_json::Value` allocations when the window layout hasn't changed.
+    fn layout_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        fn hash_container(ed: &Editor, c: &Container, h: &mut std::collections::hash_map::DefaultHasher) {
+            1u8.hash(h);
+            (c.kind as u8).hash(h);
+            c.focus.hash(h);
+            c.children.len().hash(h);
+            for s in &c.sizes {
+                s.to_bits().hash(h);
+            }
+            for ch in &c.children {
+                match ch {
+                    Node::Window(w) => {
+                        0u8.hash(h);
+                        buffer_id_to_u64(ed.windows[*w].buffer).hash(h);
+                    }
+                    Node::Container(sub) => hash_container(ed, sub, h),
+                }
+            }
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        hash_container(self, &self.layout.root, &mut h);
+        window_id_to_u64(self.focused).hash(&mut h);
+        self.layout.fullscreen.is_some().hash(&mut h);
+        h.finish()
+    }
+
     pub fn window_configuration(&self) -> Value {
         let leaves = self.layout.leaves();
         let tree = self.layout.to_json(&|w| serde_json::json!({"buffer": buffer_id_to_u64(self.windows[w].buffer)}));
@@ -1502,12 +1537,16 @@ impl Editor {
         // Report layout changes once per frame with the previous layout (winner-style undo).
         // Prompts preview layouts, so changes are only recorded outside the minibuffer.
         if self.minibuffer.is_none() {
-            let now = self.window_configuration();
-            match self.last_layout.replace(now.clone()) {
-                Some(prev) if prev != now => {
-                    self.run_hook("window-layout-changed", &serde_json::json!({"previous": prev, "current": now}));
+            let fp = self.layout_fingerprint();
+            if self.last_layout_fp != Some(fp) {
+                self.last_layout_fp = Some(fp);
+                let now = self.window_configuration();
+                match self.last_layout.replace(now.clone()) {
+                    Some(prev) if prev != now => {
+                        self.run_hook("window-layout-changed", &serde_json::json!({"previous": prev, "current": now}));
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         let segs = self.status_segments.clone();

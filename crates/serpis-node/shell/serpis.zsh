@@ -29,6 +29,6 @@ __serpis_preexec() {
   builtin print -n "\e]133;C\a"
 }
 
-builtin autoload -Uz add-zsh-hook
-add-zsh-hook precmd __serpis_precmd
-add-zsh-hook preexec __serpis_preexec
+builtin typeset -ga precmd_functions preexec_functions
+(( ${precmd_functions[(I)__serpis_precmd]} )) || precmd_functions+=(__serpis_precmd)
+(( ${preexec_functions[(I)__serpis_preexec]} )) || preexec_functions+=(__serpis_preexec)

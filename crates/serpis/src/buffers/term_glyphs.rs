@@ -72,8 +72,19 @@ fn round_cap(cell: Rect) -> Vec<Pos2> {
 pub fn block_or_box(c: char, cell: Rect, ppp: f32, color: Color32, out: &mut Vec<Shape>) -> bool {
     let g = Px::new(cell, ppp, color);
     match c as u32 {
-        0x2580..=0x259F => g.block(c, out),
-        0x2500..=0x257F => g.box_drawing(c, out),
+        0x2580..=0x259F => g.block(c, None, out),
+        0x2500..=0x257F => g.box_drawing(c, None, out),
+        _ => false,
+    }
+}
+
+/// Like [`block_or_box`], but appends filled rectangles directly into a shared `mesh` instead
+/// of allocating a separate `Mesh` shape per cell.
+pub fn block_or_box_into(c: char, cell: Rect, ppp: f32, color: Color32, mesh: &mut Mesh, out: &mut Vec<Shape>) -> bool {
+    let g = Px::new(cell, ppp, color);
+    match c as u32 {
+        0x2580..=0x259F => g.block(c, Some(mesh), out),
+        0x2500..=0x257F => g.box_drawing(c, Some(mesh), out),
         _ => false,
     }
 }
@@ -102,12 +113,17 @@ impl Px {
     }
     /// A filled rectangle between device pixel coordinates: a plain mesh, not a rect shape,
     /// which egui feathers (and draws as a line segment when thin, moved to a pixel centre).
-    fn fill(&self, x0: f32, y0: f32, x1: f32, y1: f32, color: Color32, out: &mut Vec<Shape>) {
+    fn fill(&self, x0: f32, y0: f32, x1: f32, y1: f32, color: Color32, shared: &mut Option<&mut Mesh>, out: &mut Vec<Shape>) {
         if x1 > x0 && y1 > y0 {
             let s = 1.0 / self.ppp;
-            let mut mesh = Mesh::default();
-            mesh.add_colored_rect(Rect::from_min_max(pos2(x0 * s, y0 * s), pos2(x1 * s, y1 * s)), color);
-            out.push(Shape::mesh(mesh));
+            let r = Rect::from_min_max(pos2(x0 * s, y0 * s), pos2(x1 * s, y1 * s));
+            if let Some(m) = shared.as_deref_mut() {
+                m.add_colored_rect(r, color);
+            } else {
+                let mut mesh = Mesh::default();
+                mesh.add_colored_rect(r, color);
+                out.push(Shape::mesh(mesh));
+            }
         }
     }
     /// The cell split at `f` of its width (rounded to a pixel).
@@ -118,19 +134,19 @@ impl Px {
         self.y0 + (self.h() * f).round()
     }
 
-    fn block(&self, c: char, out: &mut Vec<Shape>) -> bool {
+    fn block(&self, c: char, mut shared: Option<&mut Mesh>, out: &mut Vec<Shape>) -> bool {
         let (x0, y0, x1, y1, col) = (self.x0, self.y0, self.x1, self.y1, self.color);
         let u = c as u32;
         match u {
-            0x2580 => self.fill(x0, y0, x1, self.fy(0.5), col, out),
+            0x2580 => self.fill(x0, y0, x1, self.fy(0.5), col, &mut shared, out),
             // Lower one eighth .. full block.
-            0x2581..=0x2588 => self.fill(x0, self.fy(1.0 - (u - 0x2580) as f32 / 8.0), x1, y1, col, out),
+            0x2581..=0x2588 => self.fill(x0, self.fy(1.0 - (u - 0x2580) as f32 / 8.0), x1, y1, col, &mut shared, out),
             // Left seven eighths .. left one eighth.
-            0x2589..=0x258F => self.fill(x0, y0, self.fx((0x2590 - u) as f32 / 8.0), y1, col, out),
-            0x2590 => self.fill(self.fx(0.5), y0, x1, y1, col, out),
-            0x2591..=0x2593 => self.fill(x0, y0, x1, y1, col.gamma_multiply((u - 0x2590) as f32 / 4.0), out),
-            0x2594 => self.fill(x0, y0, x1, self.fy(1.0 / 8.0), col, out),
-            0x2595 => self.fill(self.fx(7.0 / 8.0), y0, x1, y1, col, out),
+            0x2589..=0x258F => self.fill(x0, y0, self.fx((0x2590 - u) as f32 / 8.0), y1, col, &mut shared, out),
+            0x2590 => self.fill(self.fx(0.5), y0, x1, y1, col, &mut shared, out),
+            0x2591..=0x2593 => self.fill(x0, y0, x1, y1, col.gamma_multiply((u - 0x2590) as f32 / 4.0), &mut shared, out),
+            0x2594 => self.fill(x0, y0, x1, self.fy(1.0 / 8.0), col, &mut shared, out),
+            0x2595 => self.fill(self.fx(7.0 / 8.0), y0, x1, y1, col, &mut shared, out),
             _ => {
                 // Quadrants: upper left 1, upper right 2, lower left 4, lower right 8.
                 const Q: [u8; 10] = [4, 8, 1, 1 | 4 | 8, 1 | 8, 1 | 2 | 4, 1 | 2 | 8, 2, 2 | 4, 2 | 4 | 8];
@@ -138,7 +154,7 @@ impl Px {
                 let (mx, my) = (self.fx(0.5), self.fy(0.5));
                 for (bit, (a, b, c, d)) in [(1, (x0, y0, mx, my)), (2, (mx, y0, x1, my)), (4, (x0, my, mx, y1)), (8, (mx, my, x1, y1))] {
                     if q & bit != 0 {
-                        self.fill(a, b, c, d, col, out);
+                        self.fill(a, b, c, d, col, &mut shared, out);
                     }
                 }
             }
@@ -151,30 +167,30 @@ impl Px {
         (self.h() / 17.0).round().max(1.0)
     }
 
-    fn box_drawing(&self, c: char, out: &mut Vec<Shape>) -> bool {
+    fn box_drawing(&self, c: char, mut shared: Option<&mut Mesh>, out: &mut Vec<Shape>) -> bool {
         let u = c as u32;
         match u {
             0x2504..=0x250B => {
                 let i = u - 0x2504;
-                return self.dashes(if i < 4 { 3 } else { 4 }, i % 2 == 1, (i / 2) % 2 == 1, out);
+                return self.dashes(if i < 4 { 3 } else { 4 }, i % 2 == 1, (i / 2) % 2 == 1, &mut shared, out);
             }
             0x254C..=0x254F => {
                 let i = u - 0x254C;
-                return self.dashes(2, i % 2 == 1, i >= 2, out);
+                return self.dashes(2, i % 2 == 1, i >= 2, &mut shared, out);
             }
             0x256D..=0x2570 => return self.arc(u - 0x256D, out),
             0x2571..=0x2573 => return self.diagonals(u, out),
             _ => {}
         }
         let Some(w) = box_weights(u) else { return false };
-        self.lines(w, out);
+        self.lines(w, &mut shared, out);
         true
     }
 
     /// Lines from the centre to the cell's edges, `w` (up, right, down, left) each 0 none,
     /// 1 light, 2 heavy, 3 double. They join as Ghostty's do: an arm reaches over the lines
     /// across it, and double lines leave their inner corners open.
-    fn lines(&self, [up, right, down, left]: [u8; 4], out: &mut Vec<Shape>) {
+    fn lines(&self, [up, right, down, left]: [u8; 4], shared: &mut Option<&mut Mesh>, out: &mut Vec<Shape>) {
         let (x0, y0, x1, y1, col) = (self.x0, self.y0, self.x1, self.y1, self.color);
         let t = self.light();
         let thick = |w: u8| if w == 2 { 2.0 * t } else { t };
@@ -213,11 +229,16 @@ impl Px {
                     (cx, cx)
                 }
             };
-            let strokes: Vec<(f32, f32, bool)> =
-                if w == 3 { vec![(ha, ha + t, true), (ha + 2.0 * t, ha + 3.0 * t, false)] } else { vec![(hpos(thick(w)), hpos(thick(w)) + thick(w), true)] };
-            for (a, b, top) in strokes {
+            let strokes: [(f32, f32, bool); 2] = if w == 3 {
+                [(ha, ha + t, true), (ha + 2.0 * t, ha + 3.0 * t, false)]
+            } else {
+                let p = hpos(thick(w));
+                [(p, p + thick(w), true), (0.0, 0.0, false)]
+            };
+            let count = if w == 3 { 2 } else { 1 };
+            for &(a, b, top) in &strokes[..count] {
                 let (end, start) = reach(top);
-                if is_left { self.fill(x0, a, end, b, col, out) } else { self.fill(start, a, x1, b, col, out) }
+                if is_left { self.fill(x0, a, end, b, col, shared, out) } else { self.fill(start, a, x1, b, col, shared, out) }
             }
         }
         for (w, is_up) in [(up, true), (down, false)] {
@@ -241,18 +262,23 @@ impl Px {
                     (cy, cy)
                 }
             };
-            let strokes: Vec<(f32, f32, bool)> =
-                if w == 3 { vec![(va, va + t, true), (va + 2.0 * t, va + 3.0 * t, false)] } else { vec![(vpos(thick(w)), vpos(thick(w)) + thick(w), true)] };
-            for (a, b, l) in strokes {
+            let strokes: [(f32, f32, bool); 2] = if w == 3 {
+                [(va, va + t, true), (va + 2.0 * t, va + 3.0 * t, false)]
+            } else {
+                let p = vpos(thick(w));
+                [(p, p + thick(w), true), (0.0, 0.0, false)]
+            };
+            let count = if w == 3 { 2 } else { 1 };
+            for &(a, b, l) in &strokes[..count] {
                 let (end, start) = reach(l);
-                if is_up { self.fill(a, y0, b, end, col, out) } else { self.fill(a, start, b, y1, col, out) }
+                if is_up { self.fill(a, y0, b, end, col, shared, out) } else { self.fill(a, start, b, y1, col, shared, out) }
             }
         }
     }
 
     /// `n` dashes across the cell (vertical when `vertical`), each gap split over both ends so
     /// dashes in neighbouring cells are evenly spaced.
-    fn dashes(&self, n: u32, heavy: bool, vertical: bool, out: &mut Vec<Shape>) -> bool {
+    fn dashes(&self, n: u32, heavy: bool, vertical: bool, shared: &mut Option<&mut Mesh>, out: &mut Vec<Shape>) -> bool {
         let th = if heavy { 2.0 * self.light() } else { self.light() };
         let (len, start) = if vertical { (self.h(), self.y0) } else { (self.w(), self.x0) };
         let gap = (len / (2.0 * n as f32)).round().max(1.0);
@@ -261,10 +287,10 @@ impl Px {
             let b = start + (len * (i + 1) as f32 / n as f32).round() - (gap / 2.0).ceil();
             if vertical {
                 let x = self.x0 + ((self.w() - th) / 2.0).floor();
-                self.fill(x, a, x + th, b, self.color, out);
+                self.fill(x, a, x + th, b, self.color, shared, out);
             } else {
                 let y = self.y0 + ((self.h() - th) / 2.0).floor();
-                self.fill(a, y, b, y + th, self.color, out);
+                self.fill(a, y, b, y + th, self.color, shared, out);
             }
         }
         true

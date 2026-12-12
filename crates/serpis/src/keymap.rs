@@ -140,16 +140,20 @@ fn strip_owner(b: Binding, owner: &str) -> Option<Binding> {
 #[derive(Default)]
 pub struct Keymaps {
     pub maps: HashMap<String, Keymap>,
+    /// Bumped whenever any keymap is mutated (invalidates `commands::all_bindings` cache).
+    pub generation: u64,
 }
 
 impl Keymaps {
     pub fn get_mut(&mut self, name: &str) -> &mut Keymap {
+        self.generation = self.generation.wrapping_add(1);
         self.maps.entry(name.to_string()).or_default()
     }
     pub fn get(&self, name: &str) -> Option<&Keymap> {
         self.maps.get(name)
     }
     pub fn remove_owner(&mut self, owner: &str) {
+        self.generation = self.generation.wrapping_add(1);
         for m in self.maps.values_mut() {
             m.remove_owner(owner);
         }
