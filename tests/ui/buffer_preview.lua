@@ -55,8 +55,9 @@ steps({
     return 1500
   end,
   function()
-    -- A resize reaches the shell as SIGWINCH: it says so in the terminal.
-    serpis.buffer.insert("TRAPWINCH() { echo RESIZED-BY-SOMEONE }; clear; echo PREVIEW-MARK\r")
+    -- A resize reaches the shell as SIGWINCH: it says so in the terminal (split the literal so
+    -- the command itself in scrollback doesn't match the check below).
+    serpis.buffer.insert("TRAPWINCH() { printf 'RESIZED-%s\\n' BY-SOMEONE }; clear; echo PREVIEW-MARK\r")
     return 800
   end,
   function()

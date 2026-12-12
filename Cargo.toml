@@ -17,6 +17,7 @@ serpis = { path = "crates/serpis" }
 serpis-testkit = { path = "crates/serpis-testkit" }
 serpis-json = { path = "crates/serpis-json" }
 tikv-jemallocator = { version = "0.8", features = ["override_allocator_on_supported_platforms"] }
+libghostty-vt = { git = "https://github.com/Uzaaft/libghostty-rs", rev = "0d92d01ea5da465961d82f33a3eacbdb40b38a56", features = ["vendored", "kitty-graphics", "png"] }
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

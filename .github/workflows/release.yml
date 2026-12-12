@@ -11,7 +11,7 @@ permissions:
 
 env:
   RUST_VERSION: "1.99.1"
-  ZIG_VERSION: "0.16.0"
+  ZIG_VERSION: "0.17.1"
   MACOSX_DEPLOYMENT_TARGET: "12.0"
 
 jobs:

@@ -8,3 +8,6 @@ rustflags = ["-C", "prefer-dynamic"]
 # build's terminals hundreds of times slower (termbench: minutes instead of seconds).
 [env]
 LIBGHOSTTY_VT_SYS_OPTIMIZE = "ReleaseFast"
+# libghostty-vt-sys extracts Ghostty's source tarball under target/ with no .git directory;
+# stop Ghostty's build.zig from walking up into serpis's .git and panicking on serpis's v* tags.
+GIT_CEILING_DIRECTORIES = { value = "target", relative = true }

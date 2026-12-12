@@ -1,6 +1,6 @@
 [package]
 name = "serpis-bench"
-description = "Benchmarks: JSON parsing (serde_json, simd-json) and global allocators on serpis's payloads"
+description = "Benchmarks: JSON parsing (serde_json, simd-json), global allocators, and libghostty-vt terminal throughput"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,6 +20,7 @@ simd-json = { version = "0.19", features = ["big-int-as-float"] }
 serpis-ai.workspace = true
 serpis-proto.workspace = true
 serpis-json.workspace = true
+libghostty-vt.workspace = true
 mimalloc = { version = "0.1", optional = true }
 tikv-jemallocator = { version = "0.8", optional = true }
 snmalloc-rs = { version = "0.7", optional = true }
@@ -34,4 +35,8 @@ harness = false
 
 [[bench]]
 name = "alloc"
+harness = false
+
+[[bench]]
+name = "vt"
 harness = false

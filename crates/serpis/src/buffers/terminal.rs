@@ -17,23 +17,25 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
+use libghostty_vt::color::Rgb;
+use libghostty_vt::effect::{
+    self, ClipboardWriteError, ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, PrimaryDeviceAttributes, SecondaryDeviceAttributes, TertiaryDeviceAttributes,
+};
 use libghostty_vt::focus;
 use libghostty_vt::key::{self, Key as GKey};
+use libghostty_vt::mode::Mode;
 use libghostty_vt::mouse as gmouse;
-use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RenderState, RowId, RowIterator};
+use libghostty_vt::point::{Coordinate as PointCoordinate, Point};
+use libghostty_vt::render::{CellIterator, Dirty, ImageLayer, RenderState, RowId, RowIterator};
+use libghostty_vt::report::{ColorScheme, SizeReportSize};
 use libghostty_vt::screen::{CellSemanticContent, CellWide, RowSemanticPrompt, Screen};
-use libghostty_vt::style::{RgbColor, StyleColor, Underline};
-use libghostty_vt::terminal::{
-    ClipboardWriteError, ColorScheme, ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, Mode, Point, PointCoordinate, PrimaryDeviceAttributes, ScrollViewport,
-    SecondaryDeviceAttributes, Terminal, TertiaryDeviceAttributes,
-};
+use libghostty_vt::style::{StyleColor, Underline};
+use libghostty_vt::terminal::{CursorStyle, ScrollViewport, Terminal};
 
 use crate::buffer::{Activity, ActivityState, Buffer, Modeline, PreviewArgs, ProcessStatus};
 use crate::editor::Editor;
@@ -88,8 +90,125 @@ impl Sink {
     }
 }
 
+/// Effect handler owned by [`Terminal`], responding to VT queries and recording async side effects.
+struct TermEffects {
+    sink: Sink,
+    cols: u16,
+    rows: u16,
+    cell_px: (u32, u32),
+    dark_theme: bool,
+    clipboard_write_allowed: bool,
+    render_held: bool,
+    render_hold_since: Option<Instant>,
+    pending_notifications: Vec<(String, String)>,
+}
+
+impl effect::OnPtyWrite for TermEffects {
+    fn on_pty_write<'t>(&mut self, _term: &'t Terminal<'_>, data: &'t [u8]) {
+        self.sink.write(data);
+    }
+}
+
+impl effect::OnSize for TermEffects {
+    fn on_size(&mut self, _term: &Terminal<'_>) -> Option<SizeReportSize> {
+        Some(SizeReportSize {
+            rows: self.rows,
+            columns: self.cols,
+            cell_width: self.cell_px.0,
+            cell_height: self.cell_px.1,
+        })
+    }
+}
+
+impl effect::OnXtversion for TermEffects {
+    fn on_xtversion<'t>(&mut self, _term: &'t Terminal<'_>) -> Option<&'t [u8]> {
+        Some(concat!("serpis ", env!("CARGO_PKG_VERSION")).as_bytes())
+    }
+}
+
+impl effect::OnDeviceAttributes for TermEffects {
+    fn on_device_attributes(&mut self, _term: &Terminal<'_>) -> Option<DeviceAttributes> {
+        Some(device_attributes())
+    }
+}
+
+impl effect::OnColorScheme for TermEffects {
+    fn on_color_scheme(&mut self, _term: &Terminal<'_>) -> Option<ColorScheme> {
+        Some(if self.dark_theme { ColorScheme::Dark } else { ColorScheme::Light })
+    }
+}
+
+impl effect::OnClipboardWrite for TermEffects {
+    fn on_clipboard_write<'t>(&mut self, _term: &'t Terminal<'_>, req: effect::ClipboardWrite<'t>) -> effect::Replied {
+        if !self.clipboard_write_allowed {
+            return req.reply(Err(ClipboardWriteError::Denied)).with_remember(false).finish();
+        }
+        let mut wrote = false;
+        let mut any = false;
+        for c in req.contents() {
+            any = true;
+            if c.mime.starts_with(b"text/plain")
+                && let Ok(s) = std::str::from_utf8(c.data)
+            {
+                crate::clipboard::set(s);
+                wrote = true;
+                break;
+            }
+        }
+        if !any {
+            // Empty OSC 52 payload clears the clipboard.
+            crate::clipboard::set("");
+            wrote = true;
+        }
+        let res = if wrote { Ok(()) } else { Err(ClipboardWriteError::Unsupported) };
+        req.reply(res).with_remember(true).finish()
+    }
+}
+
+impl effect::OnDesktopNotification for TermEffects {
+    fn on_desktop_notification<'t>(&mut self, _term: &'t Terminal<'_>, notif: effect::DesktopNotification<'t>) {
+        let title = String::from_utf8_lossy(notif.title()).into_owned();
+        let body = String::from_utf8_lossy(notif.body()).into_owned();
+        if title.is_empty() && body.is_empty() {
+            return;
+        }
+        if self.pending_notifications.len() < 16 {
+            self.pending_notifications.push((title, body));
+        }
+    }
+}
+
+impl effect::OnRenderHold for TermEffects {
+    fn on_render_hold(&mut self, _term: &Terminal<'_>, is_held: bool) {
+        self.render_held = is_held;
+        self.render_hold_since = is_held.then(Instant::now);
+    }
+}
+
+fn register_term_effects(term: &mut Terminal<'static>, effects: TermEffects) -> anyhow::Result<()> {
+    term.register_effects(effects)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .with_on_pty_write()
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .with_on_size()
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .with_on_xtversion()
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .with_on_device_attributes()
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .with_on_color_scheme()
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .with_on_clipboard_write()
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .with_on_desktop_notification()
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .with_on_render_hold()
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    Ok(())
+}
+
 pub struct TerminalBuffer {
-    term: Terminal<'static, 'static>,
+    term: Terminal<'static>,
     render: RenderState<'static>,
     rows_it: RowIterator<'static>,
     cells_it: CellIterator<'static>,
@@ -100,19 +219,8 @@ pub struct TerminalBuffer {
     io: Io,
     sink: Sink,
     rx: mpsc::Receiver<PtyMsg>,
-    grid: Arc<AtomicU32>,
-    /// A cell's size in pixels as programs are told (CSI 16 t; image sizes), width << 16 | height.
-    cell_px: Arc<AtomicU32>,
-    /// Shared with the `on_color_scheme` callback (CSI ? 996 n).
-    dark_theme: Arc<AtomicBool>,
-    /// Shared with the `on_clipboard_write` callback (OSC 52 / 5522).
-    clipboard_write_allowed: Arc<AtomicBool>,
-    /// DEC 2026 synchronized output hold state, updated by `on_render_hold`.
-    render_held: Rc<Cell<bool>>,
-    render_hold_since: Rc<Cell<Option<Instant>>>,
-    /// Desktop notifications queued by OSC 9 / OSC 777 and delivered in `poll`.
-    pending_notifications: Rc<RefCell<Vec<(String, String)>>>,
     pub images: super::term_images::Images,
+    anim_clock: Instant,
     cell: Vec2,
     cols: u16,
     rows: u16,
@@ -129,8 +237,6 @@ pub struct TerminalBuffer {
     selecting: bool,
     /// Mouse button currently pressed while forwarding mouse reporting to the program.
     mouse_button_down: Option<gmouse::Button>,
-    /// Last configured mouse encoder options (avoids resetting `last_cell` dedup state on every event).
-    mouse_enc_cfg: Option<(gmouse::TrackingMode, gmouse::Format, gmouse::EncoderSize)>,
     /// Fractional scroll accumulator (lines/events), preserving small trackpad deltas.
     scroll_accum: Vec2,
     last_scroll_at: Option<Instant>,
@@ -223,8 +329,6 @@ struct CachedRow {
     icons: Vec<(u16, char, u8, Color32)>,
     /// Extra decorations (colored/styled underlines, overlines): (start_col, col_count, kind, color).
     decorations: Vec<(u16, u16, DecoKind, Color32)>,
-    /// Kitty virtual image placeholder cells (col-based; viewport y filled when painting).
-    placeholders: Vec<super::term_images::PlaceholderCell>,
 }
 
 #[derive(Default)]
@@ -342,7 +446,7 @@ fn word_at(line: &str, col: usize) -> (usize, usize) {
     (start, end)
 }
 
-fn rgb(c: RgbColor) -> Color32 {
+fn rgb(c: Rgb) -> Color32 {
     Color32::from_rgb(c.r, c.g, c.b)
 }
 
@@ -453,99 +557,44 @@ impl TerminalBuffer {
         Ok((Io::Pty { master: master.clone(), child, shell }, Sink::Fd(master)))
     }
 
+    fn effects(&self) -> &TermEffects {
+        self.term.effect_handler::<TermEffects>().expect("TermEffects registered")
+    }
+
+    fn effects_mut(&mut self) -> &mut TermEffects {
+        self.term.effect_handler_mut::<TermEffects>().expect("TermEffects registered")
+    }
+
     fn with_io(ed: &mut Editor, io: Io, sink: Sink, rx: mpsc::Receiver<PtyMsg>, cwd: std::path::PathBuf, cols: u16, rows: u16) -> anyhow::Result<Self> {
-        let grid = Arc::new(AtomicU32::new(((cols as u32) << 16) | rows as u32));
-        let cell_px = Arc::new(AtomicU32::new((8 << 16) | 16));
-        let dark_theme = Arc::new(AtomicBool::new(ed.theme.dark));
-        let clipboard_write_allowed = Arc::new(AtomicBool::new(ed.var("terminal-clipboard-write").and_then(serde_json::Value::as_bool).unwrap_or(true)));
-        let render_held = Rc::new(Cell::new(false));
-        let render_hold_since = Rc::new(Cell::new(None));
-        let pending_notifications = Rc::new(RefCell::new(Vec::new()));
+        // Must install the global PNG decoder before the first libghostty-vt call freezes `sys::GATE`.
+        super::term_images::init();
         let mut term = Terminal::new(cols, rows).map_err(|e| anyhow::anyhow!("libghostty: {e:?}"))?;
+        let _ = term.resize(cols, rows, 8, 16);
         term.set_scrollback_max_lines(Some(SCROLLBACK_LINES)).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let _ = term.set_terminfo_name(TERM);
         // Images (Kitty graphics protocol), sent inline, from files or from shared memory as
         // local programs do (kitten icat, yazi).
         let mb = ed.var("terminal-image-storage-mb").and_then(serde_json::Value::as_u64).unwrap_or(320);
         if mb > 0 {
-            super::term_images::init();
-            let _ = term.set_kitty_image_storage_limit(mb * 1024 * 1024);
+            let _ = term.set_kitty_image_storage_limit(Some(mb * 1024 * 1024));
             let _ = term.set_kitty_image_from_file_allowed(true);
             let _ = term.set_kitty_image_from_shared_mem_allowed(true);
             let _ = term.set_kitty_image_temp_file_dir(Some(&std::env::temp_dir()));
         }
-        {
-            let w = sink.clone();
-            let g = grid.clone();
-            let px = cell_px.clone();
-            let dark = dark_theme.clone();
-            let cb_ok = clipboard_write_allowed.clone();
-            let held = render_held.clone();
-            let held_since = render_hold_since.clone();
-            let notifs = pending_notifications.clone();
-            term.on_pty_write(move |_t, data| w.write(data))
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?
-                .on_size(move |_t| {
-                    let v = g.load(Ordering::Relaxed);
-                    let c = px.load(Ordering::Relaxed);
-                    Some(libghostty_vt::terminal::SizeReportSize {
-                        rows: (v & 0xffff) as u16,
-                        columns: (v >> 16) as u16,
-                        cell_width: c >> 16,
-                        cell_height: c & 0xffff,
-                    })
-                })
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?
-                .on_xtversion(|_t| Some(concat!("serpis ", env!("CARGO_PKG_VERSION"))))
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?
-                .on_device_attributes(|_t| Some(device_attributes()))
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?
-                .on_color_scheme(move |_t| Some(if dark.load(Ordering::Relaxed) { ColorScheme::Dark } else { ColorScheme::Light }))
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?
-                .on_clipboard_write(move |_t, req| {
-                    if !cb_ok.load(Ordering::Relaxed) {
-                        req.reply(Err(ClipboardWriteError::Denied), false);
-                        return;
-                    }
-                    let mut wrote = false;
-                    let mut any = false;
-                    for c in req.contents() {
-                        any = true;
-                        if c.mime.starts_with("text/plain") {
-                            if let Ok(s) = std::str::from_utf8(c.data) {
-                                crate::clipboard::set(s);
-                                wrote = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !any {
-                        // Empty OSC 52 payload clears the clipboard.
-                        crate::clipboard::set("");
-                        wrote = true;
-                    }
-                    let res = if wrote { Ok(()) } else { Err(ClipboardWriteError::Unsupported) };
-                    req.reply(res, true);
-                })
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?
-                .on_desktop_notification(move |_t, notif| {
-                    let title = String::from_utf8_lossy(notif.title()).into_owned();
-                    let body = String::from_utf8_lossy(notif.body()).into_owned();
-                    if title.is_empty() && body.is_empty() {
-                        return;
-                    }
-                    let mut q = notifs.borrow_mut();
-                    if q.len() < 16 {
-                        q.push((title, body));
-                    }
-                })
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?
-                .on_render_hold(move |_t, is_held| {
-                    held.set(is_held);
-                    held_since.set(is_held.then(Instant::now));
-                })
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        }
+        let effects = TermEffects {
+            sink: sink.clone(),
+            cols,
+            rows,
+            cell_px: (8, 16),
+            dark_theme: ed.theme.dark,
+            clipboard_write_allowed: ed.var("terminal-clipboard-write").and_then(serde_json::Value::as_bool).unwrap_or(true),
+            render_held: false,
+            render_hold_since: None,
+            pending_notifications: Vec::new(),
+        };
+        register_term_effects(&mut term, effects)?;
+        let mut mouse_enc = gmouse::Encoder::new().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        mouse_enc.set_track_last_cell(true);
         Ok(TerminalBuffer {
             term,
             render: RenderState::new().map_err(|e| anyhow::anyhow!("{e:?}"))?,
@@ -553,19 +602,13 @@ impl TerminalBuffer {
             cells_it: CellIterator::new().map_err(|e| anyhow::anyhow!("{e:?}"))?,
             key_enc: key::Encoder::new().map_err(|e| anyhow::anyhow!("{e:?}"))?,
             key_ev: key::Event::new().map_err(|e| anyhow::anyhow!("{e:?}"))?,
-            mouse_enc: gmouse::Encoder::new().map_err(|e| anyhow::anyhow!("{e:?}"))?,
+            mouse_enc,
             mouse_ev: gmouse::Event::new().map_err(|e| anyhow::anyhow!("{e:?}"))?,
             io,
             sink,
             rx,
-            grid,
-            cell_px,
-            dark_theme,
-            clipboard_write_allowed,
-            render_held,
-            render_hold_since,
-            pending_notifications,
             images: Default::default(),
+            anim_clock: Instant::now(),
             cell: Vec2::new(8.0, 16.0),
             cols,
             rows,
@@ -575,7 +618,6 @@ impl TerminalBuffer {
             last_press: None,
             selecting: false,
             mouse_button_down: None,
-            mouse_enc_cfg: None,
             scroll_accum: Vec2::ZERO,
             last_scroll_at: None,
             was_focused: false,
@@ -644,7 +686,7 @@ impl TerminalBuffer {
         }
         self.flush_input();
         if !self.copy_mode && !self.term.viewport_active().unwrap_or(true) {
-            self.term.scroll_viewport(ScrollViewport::Bottom);
+            let _ = self.term.scroll_viewport(ScrollViewport::Bottom);
         }
     }
 
@@ -652,7 +694,7 @@ impl TerminalBuffer {
         let data = self.paste_bytes(text);
         self.send_input(&data);
         if !self.copy_mode && !self.term.viewport_active().unwrap_or(true) {
-            self.term.scroll_viewport(ScrollViewport::Bottom);
+            let _ = self.term.scroll_viewport(ScrollViewport::Bottom);
         }
     }
 
@@ -741,8 +783,6 @@ impl TerminalBuffer {
             .set_unshifted_codepoint(ucp)
             .set_utf8(utf8);
         let before = self.out.len();
-        // libghostty's retry on a full buffer under-reserves and drops the key; leave room.
-        self.out.reserve(64);
         let _ = self
             .key_enc
             .set_options_from_terminal(&self.term)
@@ -787,7 +827,6 @@ impl TerminalBuffer {
             .set_unshifted_codepoint(ucp)
             .set_utf8(None::<&str>);
         let before = self.out.len();
-        self.out.reserve(64);
         let _ = self
             .key_enc
             .set_options_from_terminal(&self.term)
@@ -870,8 +909,8 @@ impl TerminalBuffer {
     }
 
     fn mouse_cell_px(&self) -> (u32, u32) {
-        let px = self.cell_px.load(Ordering::Relaxed);
-        ((px >> 16).max(1), (px & 0xffff).max(1))
+        let (cw, ch) = self.effects().cell_px;
+        (cw.max(1), ch.max(1))
     }
 
     fn mouse_encoder_size(&self) -> gmouse::EncoderSize {
@@ -904,32 +943,6 @@ impl TerminalBuffer {
         gmouse::Position { x, y }
     }
 
-    fn mouse_config(&self) -> (gmouse::TrackingMode, gmouse::Format) {
-        let mode = if self.term.mode(Mode::ANY_MOUSE).unwrap_or(false) {
-            gmouse::TrackingMode::Any
-        } else if self.term.mode(Mode::BUTTON_MOUSE).unwrap_or(false) {
-            gmouse::TrackingMode::Button
-        } else if self.term.mode(Mode::NORMAL_MOUSE).unwrap_or(false) {
-            gmouse::TrackingMode::Normal
-        } else if self.term.mode(Mode::X10_MOUSE).unwrap_or(false) {
-            gmouse::TrackingMode::X10
-        } else {
-            gmouse::TrackingMode::None
-        };
-        let fmt = if self.term.mode(Mode::SGR_PIXELS_MOUSE).unwrap_or(false) {
-            gmouse::Format::SgrPixels
-        } else if self.term.mode(Mode::SGR_MOUSE).unwrap_or(false) {
-            gmouse::Format::Sgr
-        } else if self.term.mode(Mode::URXVT_MOUSE).unwrap_or(false) {
-            gmouse::Format::Urxvt
-        } else if self.term.mode(Mode::UTF8_MOUSE).unwrap_or(false) {
-            gmouse::Format::Utf8
-        } else {
-            gmouse::Format::X10
-        };
-        (mode, fmt)
-    }
-
     fn encode_mouse_event(
         &mut self,
         action: gmouse::Action,
@@ -939,26 +952,15 @@ impl TerminalBuffer {
         any_button_pressed: bool,
         out: &mut Vec<u8>,
     ) {
-        let (mode, fmt) = self.mouse_config();
         let size = self.mouse_encoder_size();
-        let cfg = (mode, fmt, size);
-        // Only reconfigure the encoder when mode/format/size changed; libghostty resets
-        // `last_cell` dedup state on `set_options_from_terminal` and `set_size`.
-        if self.mouse_enc_cfg != Some(cfg) {
-            self.mouse_enc_cfg = Some(cfg);
-            self.mouse_enc
-                .set_tracking_mode(mode)
-                .set_format(fmt)
-                .set_size(size)
-                .set_track_last_cell(true);
-        }
+        self.mouse_enc.set_options_from_terminal(&self.term);
+        let _ = self.mouse_enc.set_size(size);
         self.mouse_enc.set_any_button_pressed(any_button_pressed);
         self.mouse_ev
             .set_action(action)
             .set_button(button)
             .set_mods(mods)
             .set_position(pos);
-        out.reserve(32);
         let _ = self.mouse_enc.encode_to_vec(&self.mouse_ev, out);
     }
 
@@ -1162,7 +1164,7 @@ impl TerminalBuffer {
                 self.write(&wheel_bytes);
             }
             if viewport_delta != 0 {
-                self.term.scroll_viewport(ScrollViewport::Delta(viewport_delta));
+                let _ = self.term.scroll_viewport(ScrollViewport::Delta(viewport_delta));
             }
         }
     }
@@ -1184,9 +1186,9 @@ impl TerminalBuffer {
             self.selecting = true;
         } else if self.selecting && down {
             if pos.y < rect.top() {
-                self.term.scroll_viewport(ScrollViewport::Delta(-1));
+                let _ = self.term.scroll_viewport(ScrollViewport::Delta(-1));
             } else if pos.y > rect.bottom() {
-                self.term.scroll_viewport(ScrollViewport::Delta(1));
+                let _ = self.term.scroll_viewport(ScrollViewport::Delta(1));
             }
             if let Some(mut m) = self.mouse_sel.get() {
                 m.head = self.cell_at(pos);
@@ -1219,7 +1221,7 @@ impl TerminalBuffer {
             self.copy_mode = false;
             self.anchor = None;
             if !self.term.viewport_active().unwrap_or(true) {
-                self.term.scroll_viewport(ScrollViewport::Bottom);
+                let _ = self.term.scroll_viewport(ScrollViewport::Bottom);
             }
         }
     }
@@ -1243,7 +1245,7 @@ impl TerminalBuffer {
         if got {
             self.invalidate_rows(false);
             if let Ok(t) = self.term.title() {
-                self.title = t.to_string();
+                self.title = String::from_utf8_lossy(t).into_owned();
             }
         }
         got
@@ -1814,9 +1816,9 @@ impl TerminalBuffer {
         let rows = self.rows as usize;
         let l = self.cursor.line;
         if l < top {
-            self.term.scroll_viewport(ScrollViewport::Row(l));
+            let _ = self.term.scroll_viewport(ScrollViewport::Row(l));
         } else if l >= top + rows {
-            self.term.scroll_viewport(ScrollViewport::Row(l + 1 - rows));
+            let _ = self.term.scroll_viewport(ScrollViewport::Row(l + 1 - rows));
         }
     }
 }
@@ -2008,13 +2010,13 @@ fn map_egui_key(key: egui::Key) -> Option<(GKey, char)> {
     (k != GKey::Unidentified).then_some((k, ucp))
 }
 
-fn palette_hash(pal: &[RgbColor; 256]) -> u64 {
+fn palette_hash(pal: &[Rgb; 256]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     pal.hash(&mut h);
     h.finish()
 }
 
-fn resolve_style_color(c: StyleColor, pal: Option<&[RgbColor; 256]>, fallback: Color32) -> Color32 {
+fn resolve_style_color(c: StyleColor, pal: Option<&[Rgb; 256]>, fallback: Color32) -> Color32 {
     match c {
         StyleColor::None => fallback,
         StyleColor::Rgb(r) => rgb(r),
@@ -2265,7 +2267,7 @@ fn build_cached_row(
     bold_weight: f32,
     default_fg: Color32,
     default_bg: Color32,
-    palette: Option<&[RgbColor; 256]>,
+    palette: Option<&[Rgb; 256]>,
 ) -> CachedRow {
     let mut out = CachedRow::default();
     let Ok(mut cell_iter) = cells_it.update(row) else { return out };
@@ -2359,13 +2361,8 @@ fn build_cached_row(
         }
         blank.push(n == 0 || invisible || text.trim().is_empty());
         if n > 0 && !invisible {
-            // Kitty image placeholders show part of an image instead of a glyph.
+            // Kitty virtual image placeholder cells are rendered via RenderState's image list.
             if text.starts_with(super::term_images::PLACEHOLDER) {
-                if let Ok(s) = gc.style()
-                    && let Some(c) = super::term_images::PlaceholderCell::parse(col as u32, 0, &text, &s.fg_color, &s.underline_color)
-                {
-                    out.placeholders.push(c);
-                }
                 flush_job(&mut job, run_start_x, &mut run_buf, &mut run_style, &mut out.galleys);
                 col += 1;
                 continue;
@@ -2427,8 +2424,8 @@ impl TerminalBuffer {
         if self.theme_gen != Some(ed.theme_generation) {
             let was_set = self.theme_gen.is_some();
             self.theme_gen = Some(ed.theme_generation);
-            let prev_dark = self.dark_theme.swap(theme.dark, Ordering::Relaxed);
-            let c = |c: egui::Color32| RgbColor { r: c.r(), g: c.g(), b: c.b() };
+            let prev_dark = std::mem::replace(&mut self.effects_mut().dark_theme, theme.dark);
+            let c = |c: egui::Color32| Rgb { r: c.r(), g: c.g(), b: c.b() };
             if let Ok(mut pal) = self.term.default_color_palette() {
                 for (i, a) in theme.ansi.iter().enumerate() {
                     pal.0[i] = c(*a);
@@ -2441,7 +2438,7 @@ impl TerminalBuffer {
             if was_set && prev_dark != theme.dark && !self.exited && self.term.mode(Mode::COLOR_SCHEME_REPORT).unwrap_or(false) {
                 let scheme = if theme.dark { ColorScheme::Dark } else { ColorScheme::Light };
                 let mut buf = [0u8; 32];
-                if let Ok(n) = scheme.encode_report(&mut buf) {
+                if let Ok(n) = scheme.encode(&mut buf) {
                     self.sink.write(&buf[..n]);
                 }
             }
@@ -2477,12 +2474,13 @@ impl TerminalBuffer {
         // DEC 2026 synchronized output: keep painting the previous complete frame until the
         // program exits sync mode (capped at SYNC_OUTPUT_TIMEOUT so a stuck program can't freeze).
         let mut use_held = false;
-        if allow_hold && self.render_held.get() {
-            let elapsed = self.render_hold_since.get().map_or(Duration::ZERO, |t| t.elapsed());
+        if allow_hold && self.effects().render_held {
+            let elapsed = self.effects().render_hold_since.map_or(Duration::ZERO, |t| t.elapsed());
             if elapsed >= SYNC_OUTPUT_TIMEOUT {
                 let _ = self.term.set_mode(Mode::SYNC_OUTPUT, false);
-                self.render_held.set(false);
-                self.render_hold_since.set(None);
+                let eff = self.effects_mut();
+                eff.render_held = false;
+                eff.render_hold_since = None;
             } else if !self.selecting
                 && !self.copy_mode
                 && !self.cached_frame.rows.is_empty()
@@ -2503,7 +2501,17 @@ impl TerminalBuffer {
         }
 
         if !use_held {
+            if let Ok(mut gfx) = self.term.kitty_graphics()
+                && gfx.generation().unwrap_or(0) != 0
+            {
+                let now_ms = self.anim_clock.elapsed().as_millis() as u64;
+                if let Ok(Some(next_ms)) = gfx.tick_animation(now_ms) {
+                    let wait = next_ms.saturating_sub(now_ms).max(1);
+                    ui.ctx().request_repaint_after(Duration::from_millis(wait));
+                }
+            }
             let Ok(snapshot) = self.render.update(&self.term) else { return };
+            self.images.sync(&snapshot, &self.term, ui.ctx());
             let colors = snapshot.colors().ok();
             let default_bg = colors.as_ref().map(|c| rgb(c.background)).unwrap_or(theme.bg);
             let default_fg = colors.as_ref().map(|c| rgb(c.foreground)).unwrap_or(theme.fg);
@@ -2564,9 +2572,9 @@ impl TerminalBuffer {
                 }
                 let vp = c.viewport?;
                 let style = match c.visual_style {
-                    CursorVisualStyle::Bar => CursorShape::Bar,
-                    CursorVisualStyle::Underline => CursorShape::Underline,
-                    CursorVisualStyle::BlockHollow => CursorShape::Hollow,
+                    CursorStyle::Bar => CursorShape::Bar,
+                    CursorStyle::Underline => CursorShape::Underline,
+                    CursorStyle::BlockHollow => CursorShape::Hollow,
                     _ => CursorShape::Block,
                 };
                 Some((vp.x, vp.y, style))
@@ -2576,12 +2584,9 @@ impl TerminalBuffer {
 
         let default_bg = self.cached_frame.bg;
         painter.rect_filled(rect, 0.0, default_bg);
-        let px = self.cell_px.load(Ordering::Relaxed);
-        let image_grid = super::term_images::Grid { origin, cell, cell_px: (px >> 16, px & 0xffff), clip: rect };
-        self.images.begin(&self.term);
-        for layer in [libghostty_vt::kitty::graphics::Layer::BelowBg, libghostty_vt::kitty::graphics::Layer::BelowText] {
-            self.images.paint(&self.term, layer, &painter, &image_grid);
-        }
+        let image_grid = super::term_images::Grid { origin, cell, cell_px: self.effects().cell_px, clip: rect };
+        self.images.begin();
+        self.images.paint(ImageLayer::BelowBackground, &painter, &image_grid);
 
         // Pass 1: merged cell backgrounds and selection highlights (under text so overhanging glyphs stay intact).
         let cols = self.cols as usize;
@@ -2611,11 +2616,10 @@ impl TerminalBuffer {
                 }
             }
         }
+        self.images.paint(ImageLayer::BelowText, &painter, &image_grid);
 
-        // Pass 2: shaped text runs, geometric glyphs, icons, decorations and Kitty placeholders.
+        // Pass 2: shaped text runs, geometric glyphs, icons and decorations.
         let mut glyphs: Vec<egui::Shape> = Vec::new();
-        let mut placeholders = Vec::new();
-        let mut row_cells = Vec::new();
         for (vp_y, id) in self.cached_frame.rows.iter().enumerate() {
             let Some(row) = self.render_rows.get(id) else { continue };
             let y = origin.y + vp_y as f32 * cell.y;
@@ -2638,15 +2642,6 @@ impl TerminalBuffer {
                     glyphs.push(egui::Shape::galley(pos, g, color));
                 }
             }
-            if !row.placeholders.is_empty() {
-                row_cells.clear();
-                for &pc in &row.placeholders {
-                    let mut c = pc;
-                    c.y = vp_y as i32;
-                    row_cells.push(c);
-                }
-                placeholders.extend(super::term_images::runs(&row_cells));
-            }
         }
         painter.extend(glyphs);
         for (vp_y, id) in self.cached_frame.rows.iter().enumerate() {
@@ -2663,8 +2658,7 @@ impl TerminalBuffer {
                 paint_decoration(&painter, r, kind, color);
             }
         }
-        self.images.paint_virtual(&self.term, &placeholders, &painter, &image_grid);
-        self.images.paint(&self.term, libghostty_vt::kitty::graphics::Layer::AboveText, &painter, &image_grid);
+        self.images.paint(ImageLayer::AboveText, &painter, &image_grid);
 
         let cursor_char = |p: Pos| self.char_at(p).filter(|c| !c.is_whitespace() && *c != '\n');
         let drawn_cursor_rect = |r: Rect, shape: CursorShape| match shape {
@@ -2751,13 +2745,13 @@ impl TerminalBuffer {
         // Into the scrollback and back again, so its windows keep their place.
         let top = self.viewport_top();
         if self.preview_scroll != 0 {
-            self.term.scroll_viewport(ScrollViewport::Delta(self.preview_scroll));
+            let _ = self.term.scroll_viewport(ScrollViewport::Delta(self.preview_scroll));
             // As far as it went (the scrollback has an end).
             self.preview_scroll = self.viewport_top() as isize - top as isize;
         }
         self.paint(ui, rect, origin, cell, font, false, false, ed);
         if self.viewport_top() != top {
-            self.term.scroll_viewport(ScrollViewport::Row(top));
+            let _ = self.term.scroll_viewport(ScrollViewport::Row(top));
         }
     }
 }
@@ -2769,8 +2763,8 @@ impl Buffer for TerminalBuffer {
 
     fn poll(&mut self, ed: &mut Editor) {
         self.drain_rx();
-        if !self.pending_notifications.borrow().is_empty() {
-            let notes: Vec<_> = self.pending_notifications.borrow_mut().drain(..).collect();
+        if !self.effects().pending_notifications.is_empty() {
+            let notes: Vec<_> = self.effects_mut().pending_notifications.drain(..).collect();
             if ed.var_bool("notify") && ed.var_bool("notify-terminals") {
                 let id = ed.this_buffer();
                 let fallback = id.map(|id| ed.buffer_display_name(id)).unwrap_or_else(|| self.title.clone());
@@ -2828,7 +2822,7 @@ impl Buffer for TerminalBuffer {
         // Catch PTY echoes that arrived between `logic()` and `ui()` so they render on this frame.
         self.drain_rx();
         let cb_ok = ed.var("terminal-clipboard-write").and_then(serde_json::Value::as_bool).unwrap_or(true);
-        self.clipboard_write_allowed.store(cb_ok, Ordering::Relaxed);
+        self.effects_mut().clipboard_write_allowed = cb_ok;
 
         let theme = ed.theme.clone();
         let font = FontId::monospace(theme.mono_size);
@@ -2837,18 +2831,22 @@ impl Buffer for TerminalBuffer {
         let cols = (((rect.width() - 2.0 * PAD) / self.cell.x).floor() as u16).max(2);
         let rows = (((rect.height() - 2.0 * PAD) / self.cell.y).floor() as u16).max(2);
         let ppp = ui.ctx().pixels_per_point();
-        let px = (((self.cell.x * ppp).round() as u32) << 16) | (self.cell.y * ppp).round() as u32;
+        let px = ((self.cell.x * ppp).round() as u32, (self.cell.y * ppp).round() as u32);
         // Font size changes resize cells without changing the grid: images need the new size.
-        if (cols, rows) != (self.cols, self.rows) || px != self.cell_px.load(Ordering::Relaxed) {
+        if (cols, rows) != (self.cols, self.rows) || px != self.effects().cell_px {
             if (cols, rows) != (self.cols, self.rows) && self.insert_move.take().is_some() {
                 ed.warn("Terminal resized before moving into Insert");
             }
             self.cols = cols;
             self.rows = rows;
             // Store new dimensions before `term.resize` so `on_size` / DEC 2048 reports fresh sizes.
-            self.cell_px.store(px, Ordering::Relaxed);
-            self.grid.store(((cols as u32) << 16) | rows as u32, Ordering::Relaxed);
-            let _ = self.term.resize(cols, rows, px >> 16, px & 0xffff);
+            {
+                let eff = self.effects_mut();
+                eff.cols = cols;
+                eff.rows = rows;
+                eff.cell_px = px;
+            }
+            let _ = self.term.resize(cols, rows, px.0, px.1);
             let cell = self.cell;
             match &mut self.io {
                 Io::Pty { master, .. } => {
@@ -2891,7 +2889,7 @@ impl Buffer for TerminalBuffer {
         let ok = self.encode_action(chord, None, action);
         self.flush_input();
         if ok && !self.term.viewport_active().unwrap_or(true) {
-            self.term.scroll_viewport(ScrollViewport::Bottom);
+            let _ = self.term.scroll_viewport(ScrollViewport::Bottom);
         }
         ok
     }
@@ -2919,10 +2917,11 @@ impl Buffer for TerminalBuffer {
 
     fn modeline(&self) -> Modeline {
         let mut status = Vec::new();
-        if let Ok(pwd) = self.term.pwd() {
-            if !pwd.is_empty() {
-                status.push(pwd.rsplit('/').next().unwrap_or(pwd).to_string());
-            }
+        if let Ok(pwd) = self.term.pwd()
+            && let Ok(pwd) = std::str::from_utf8(pwd)
+            && !pwd.is_empty()
+        {
+            status.push(pwd.rsplit('/').next().unwrap_or(pwd).to_string());
         }
         if let Io::Node(l) = &self.io {
             if l.machine != crate::remote::LOCAL {
@@ -2965,7 +2964,7 @@ impl Buffer for TerminalBuffer {
 
     fn directory(&self) -> Option<std::path::PathBuf> {
         // The shell reports its directory via OSC 7 (file://host/path) when integrated.
-        let pwd = self.term.pwd().ok().filter(|p| !p.is_empty()).map(|p| {
+        let pwd = self.term.pwd().ok().and_then(|p| std::str::from_utf8(p).ok()).filter(|p| !p.is_empty()).map(|p| {
             url::Url::parse(p).ok().and_then(|u| u.to_file_path().ok()).unwrap_or_else(|| std::path::PathBuf::from(p))
         });
         Some(pwd.unwrap_or_else(|| self.cwd.clone()))
@@ -3270,39 +3269,24 @@ mod tests {
         let wr = Arc::new(wr);
         let sink = Sink::Fd(wr.clone());
         let (_tx, rx) = mpsc::channel();
-        let grid = Arc::new(AtomicU32::new((80 << 16) | 24));
-        let cell_px = Arc::new(AtomicU32::new((10 << 16) | 20));
-        let dark_theme = Arc::new(AtomicBool::new(true));
-        let clipboard_write_allowed = Arc::new(AtomicBool::new(true));
-        let render_held = Rc::new(Cell::new(false));
-        let render_hold_since = Rc::new(Cell::new(None));
-        let pending_notifications = Rc::new(RefCell::new(Vec::new()));
 
+        crate::buffers::term_images::init();
         let mut term = Terminal::new(80, 24).unwrap();
-        {
-            let w = sink.clone();
-            let dark = dark_theme.clone();
-            let held = render_held.clone();
-            let held_since = render_hold_since.clone();
-            let notifs = pending_notifications.clone();
-            term.on_pty_write(move |_t, data| w.write(data))
-                .unwrap()
-                .on_device_attributes(|_t| Some(device_attributes()))
-                .unwrap()
-                .on_color_scheme(move |_t| Some(if dark.load(Ordering::Relaxed) { ColorScheme::Dark } else { ColorScheme::Light }))
-                .unwrap()
-                .on_desktop_notification(move |_t, notif| {
-                    let title = String::from_utf8_lossy(notif.title()).into_owned();
-                    let body = String::from_utf8_lossy(notif.body()).into_owned();
-                    notifs.borrow_mut().push((title, body));
-                })
-                .unwrap()
-                .on_render_hold(move |_t, is_held| {
-                    held.set(is_held);
-                    held_since.set(is_held.then(Instant::now));
-                })
-                .unwrap();
-        }
+        term.resize(80, 24, 10, 20).unwrap();
+        let effects = TermEffects {
+            sink: sink.clone(),
+            cols: 80,
+            rows: 24,
+            cell_px: (10, 20),
+            dark_theme: true,
+            clipboard_write_allowed: true,
+            render_held: false,
+            render_hold_since: None,
+            pending_notifications: Vec::new(),
+        };
+        register_term_effects(&mut term, effects).unwrap();
+        let mut mouse_enc = gmouse::Encoder::new().unwrap();
+        mouse_enc.set_track_last_cell(true);
         let tb = TerminalBuffer {
             term,
             render: RenderState::new().unwrap(),
@@ -3310,19 +3294,13 @@ mod tests {
             cells_it: CellIterator::new().unwrap(),
             key_enc: key::Encoder::new().unwrap(),
             key_ev: key::Event::new().unwrap(),
-            mouse_enc: gmouse::Encoder::new().unwrap(),
+            mouse_enc,
             mouse_ev: gmouse::Event::new().unwrap(),
             io: Io::Pty { master: wr, child: nix::unistd::Pid::from_raw(1), shell: None },
             sink,
             rx,
-            grid,
-            cell_px,
-            dark_theme,
-            clipboard_write_allowed,
-            render_held,
-            render_hold_since,
-            pending_notifications,
             images: Default::default(),
+            anim_clock: Instant::now(),
             cell: Vec2::new(10.0, 20.0),
             cols: 80,
             rows: 24,
@@ -3334,7 +3312,6 @@ mod tests {
             last_press: None,
             selecting: false,
             mouse_button_down: None,
-            mouse_enc_cfg: None,
             scroll_accum: Vec2::ZERO,
             last_scroll_at: None,
             was_focused: false,
@@ -3407,7 +3384,7 @@ mod tests {
         t.term.vt_write(b"\x1b[?996n");
         assert_eq!(drain_written(&rd), b"\x1b[?997;1n");
 
-        t.dark_theme.store(false, Ordering::Relaxed);
+        t.effects_mut().dark_theme = false;
         t.term.vt_write(b"\x1b[?996n");
         assert_eq!(drain_written(&rd), b"\x1b[?997;2n");
     }
@@ -3415,16 +3392,16 @@ mod tests {
     #[test]
     fn sync_output_render_hold_and_osc_notifications() {
         let (mut t, _rd) = test_terminal();
-        assert!(!t.render_held.get());
+        assert!(!t.effects().render_held);
         t.term.vt_write(b"\x1b[?2026hhello");
-        assert!(t.render_held.get());
+        assert!(t.effects().render_held);
         assert!(t.term.mode(Mode::SYNC_OUTPUT).unwrap());
         t.term.vt_write(b"\x1b[?2026l");
-        assert!(!t.render_held.get());
+        assert!(!t.effects().render_held);
         assert!(!t.term.mode(Mode::SYNC_OUTPUT).unwrap());
 
         t.term.vt_write(b"\x1b]777;notify;Claude;Done\x07\x1b]9;Ready\x07");
-        let notes = t.pending_notifications.borrow().clone();
+        let notes = t.effects().pending_notifications.clone();
         assert_eq!(notes, vec![("Claude".into(), "Done".into()), ("".into(), "Ready".into())]);
     }
 
