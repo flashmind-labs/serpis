@@ -17,6 +17,7 @@
 //! with their whole transcript, when it is back.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1001,6 +1002,10 @@ pub fn start_chat(ed: &mut Editor, machine: &str, chat: &str, cwd: &str, model: 
 /// Continue saved session `path` of `machine` in the buffer that shows chat `chat` (the id the
 /// session has, as far as this window knows).
 pub fn resume_into(ed: &mut Editor, machine: &str, path: &str, chat: &str) {
+    resume_into_inner(ed, machine, path, chat, None);
+}
+
+fn resume_into_inner(ed: &mut Editor, machine: &str, path: &str, chat: &str, kill_on_error: Option<BufferId>) {
     let (m, expected) = (machine.to_string(), chat.to_string());
     request(ed, machine, Request::Resume { session: path.to_string() }, move |ed, r| match r {
         // Mostly the id the session has, and attached right behind; else the one the node gave.
@@ -1012,7 +1017,15 @@ pub fn resume_into(ed: &mut Editor, machine: &str, path: &str, chat: &str) {
             send(ed, &m, Request::Attach { chat });
         }
         Ok(other) => ed.error(format!("{m}: unexpected answer {other:?}")),
-        Err(e) => ed.error(format!("{}: {e}", if m == LOCAL { "Resuming the chat" } else { &m })),
+        Err(e) => {
+            let msg = format!("{}: {e}", if m == LOCAL { "Resuming the chat" } else { &m });
+            if let Some(id) = kill_on_error {
+                ed.kill_buffer(id);
+                ed.warn(msg);
+            } else {
+                ed.error(msg);
+            }
+        }
     });
     // A session without an id resumes under another, and that one is attached above instead.
     if !chat.is_empty() {
@@ -1506,20 +1519,26 @@ pub fn reopen(ed: &mut Editor, list: &Value) {
         if chat_buffer(ed, m, c).is_some() {
             continue;
         }
+        let session = v["session"].as_str();
+        if m == LOCAL && session.is_some_and(|p| !Path::new(p).exists()) {
+            continue;
+        }
         let mut buf = ChatBuffer::new(ed, &json!({"machine": m, "chat": c}));
         // Known before the node answers: this list is saved again whatever happens meanwhile.
-        buf.node.state.session = v["session"].as_str().map(str::to_string);
+        buf.node.state.session = session.map(str::to_string);
         let id = ed.add_buffer("*chat*", Box::new(buf));
-        let (m2, c2, session) = (m.to_string(), c.to_string(), v["session"].as_str().map(str::to_string));
+        let (m2, c2, session) = (m.to_string(), c.to_string(), session.map(str::to_string));
         request(ed, m, Request::Attach { chat: c.to_string() }, move |ed, r| {
             let Err(e) = r else { return };
             // Closed there meanwhile (its node stopped, or it was idle and nobody showed it):
             // it continues from its session. Without one, the chat is gone (a machine out of
             // reach may still have it).
+            if !e.starts_with("no chat") {
+                return;
+            }
             match session {
-                Some(path) => resume_into(ed, &m2, &path, &c2),
-                None if e.starts_with("no chat") => ed.kill_buffer(id),
-                None => {}
+                Some(path) => resume_into_inner(ed, &m2, &path, &c2, Some(id)),
+                None => ed.kill_buffer(id),
             }
         });
     }
@@ -1897,5 +1916,51 @@ mod tests {
         ]});
         assert_eq!(rayfish_peers(&status), [("gpu.home.ray", "active"), ("nas.home.ray", "offline"), ("ci.work.ray", "idle")].map(|(a, b)| (a.to_string(), b.to_string())));
         assert!(rayfish_peers(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn reopen_skips_missing_local_sessions_and_drops_failed_reopened_resumes() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut ed = Editor::new(egui::Context::default(), rt.handle().clone());
+        let missing = std::env::temp_dir().join(format!("serpis-missing-{}.jsonl", uuid::Uuid::new_v4()));
+
+        reopen(&mut ed, &json!([
+            {"machine": LOCAL, "chat": "gone-local", "session": missing.to_string_lossy()},
+        ]));
+        assert!(chat_buffer(&ed, LOCAL, "gone-local").is_none());
+        assert_eq!(open_chats(&ed), json!([]));
+
+        // Keep waiters queued in memory so no real connection is spawned.
+        ed.remote.conns.insert("remote-box".into(), Conn::Connecting(Vec::new()));
+        reopen(&mut ed, &json!([
+            {"machine": "remote-box", "chat": "offline-remote", "session": "/remote/keep.jsonl"},
+            {"machine": "remote-box", "chat": "gone-remote", "session": "/remote/deleted.jsonl"},
+        ]));
+        assert!(chat_buffer(&ed, "remote-box", "offline-remote").is_some());
+        assert!(chat_buffer(&ed, "remote-box", "gone-remote").is_some());
+
+        let waiters = match ed.remote.conns.get_mut("remote-box") {
+            Some(Conn::Connecting(w)) => std::mem::take(w),
+            _ => unreachable!(),
+        };
+        assert_eq!(waiters.len(), 2);
+        let mut it = waiters.into_iter();
+        // Connection error on Attach: keep buffer, do not send a redundant Resume.
+        it.next().unwrap()(&mut ed, Err("ssh: connection refused".into()));
+        assert!(chat_buffer(&ed, "remote-box", "offline-remote").is_some());
+        assert!(matches!(ed.remote.conns.get("remote-box"), Some(Conn::Connecting(w)) if w.is_empty()));
+
+        // "no chat" on Attach triggers Resume (+ Attach); failing Resume must kill the ghost buffer.
+        it.next().unwrap()(&mut ed, Err("no chat gone-remote on this node".into()));
+        let resume_waiters = match ed.remote.conns.get_mut("remote-box") {
+            Some(Conn::Connecting(w)) => std::mem::take(w),
+            _ => unreachable!(),
+        };
+        assert_eq!(resume_waiters.len(), 2);
+        for w in resume_waiters {
+            w(&mut ed, Err("/remote/deleted.jsonl: No such file or directory (os error 2)".into()));
+        }
+        assert!(chat_buffer(&ed, "remote-box", "gone-remote").is_none());
+        assert!(chat_buffer(&ed, "remote-box", "offline-remote").is_some());
     }
 }
