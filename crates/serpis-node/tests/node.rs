@@ -161,6 +161,27 @@ fn a_node_runs_chats_for_clients_anywhere() {
         assert!(err.to_string().contains("isn't a folder"), "{err}");
         assert!(a.call(Request::Abort { chat: "nope".into() }).await.is_err());
 
+        // A model added to models-store.json after startup is found without a manual reload.
+        let fresh_spec = "openrouter/deepseek/deepseek-v4.1-flash-1214";
+        let err = a.call(Request::New { cwd: "~/project".into(), model: Some(fresh_spec.into()), thinking: None, chat: None }).await.unwrap_err();
+        assert!(err.to_string().contains(&format!("this node has no model {fresh_spec}")), "{err}");
+        let store = json!({
+            "openrouter": {
+                "models": [{
+                    "id": "deepseek/deepseek-v4.1-flash-1214",
+                    "name": "DeepSeek V4.1 Flash",
+                    "api": "openai-completions",
+                    "provider": "openrouter",
+                    "baseUrl": "https://openrouter.ai/api/v1"
+                }],
+                "checkedAt": 9_999_999_999_999u64
+            }
+        });
+        std::fs::write(agent.join("models-store.json"), store.to_string()).unwrap();
+        let added = chat_of(a.call(Request::New { cwd: "~/project".into(), model: Some(fresh_spec.into()), thinking: None, chat: None }).await.unwrap());
+        a.call(Request::SetModel { chat: added.clone(), model: fresh_spec.into() }).await.unwrap();
+        a.call(Request::Close { chat: added }).await.unwrap();
+
         // `~` is this machine's home.
         let chat = chat_of(a.call(Request::New { cwd: "~/project".into(), model: Some("mock/anthropic/claude-sonnet-4.5".into()), thinking: None, chat: None }).await.unwrap());
         a.call(Request::Attach { chat: chat.clone() }).await.unwrap();

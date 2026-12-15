@@ -1614,7 +1614,7 @@ fn reload_node_config(ed: &mut Editor) {
     });
 }
 
-/// models.json or auth.json changed here: this machine's node reads them again.
+/// models.json, auth.json or models-store.json changed here: this machine's node reads them again.
 pub fn models_changed(ed: &mut Editor) {
     if matches!(ed.remote.conns.get(LOCAL), Some(Conn::Up(_))) {
         send(ed, LOCAL, Request::ReloadModels);

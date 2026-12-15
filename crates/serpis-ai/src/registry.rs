@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -375,10 +376,18 @@ impl Registry {
     }
 
     fn save_store(&self) {
-        let st = self.state.read().unwrap();
-        if let Ok(json) = serde_json::to_string(&st.catalog) {
-            let _ = std::fs::create_dir_all(&self.paths.agent_dir);
-            let _ = std::fs::write(self.paths.models_store(), json);
+        let json = {
+            let st = self.state.read().unwrap();
+            serde_json::to_string(&st.catalog).ok()
+        };
+        let Some(json) = json else { return };
+        let _ = std::fs::create_dir_all(&self.paths.agent_dir);
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let target = self.paths.models_store();
+        let tmp = self.paths.agent_dir.join(format!(".models-store.{}.{n}.tmp", std::process::id()));
+        if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &target).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 

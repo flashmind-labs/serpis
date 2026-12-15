@@ -1544,6 +1544,10 @@ impl Node {
 
     fn find_model(&self, spec: &str) -> Result<serpis_ai::Model, String> {
         let (p, id) = spec.split_once('/').ok_or_else(|| format!("{spec}: a model is provider/id"))?;
+        if let Some(m) = self.registry.find(p, id) {
+            return Ok(m);
+        }
+        self.registry.reload();
         self.registry.find(p, id).ok_or_else(|| format!("this node has no model {spec}"))
     }
 

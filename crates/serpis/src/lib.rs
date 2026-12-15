@@ -306,6 +306,7 @@ pub fn bootstrap(ed: &mut Editor) {
     ed.rt.spawn(async move {
         let errs = reg.refresh_catalogs(false).await;
         main.send(move |ed| {
+            crate::remote::models_changed(ed);
             if !errs.is_empty() {
                 ed.warn(format!("model catalog: {}", errs.join("; ")));
             }

@@ -622,9 +622,22 @@ impl ChatBuffer {
 
     /// Use model `spec` (`provider/id`, one of the chat's machine).
     pub fn set_model_spec(&mut self, spec: &str) {
-        self.node.post(Request::SetModel { chat: self.node.chat.clone(), model: spec.to_string() });
-        // Shown at once; the node says so too, or why not.
-        self.node.state.model = Some(spec.to_string());
+        let prev = self.node.state.model.replace(spec.to_string());
+        let (machine, chat, local, spec) = (self.node.machine.clone(), self.node.chat.clone(), self.node.local(), spec.to_string());
+        let req = Request::SetModel { chat: chat.clone(), model: spec.clone() };
+        self.node.post_then(req, move |ed, r| {
+            let Err(why) = r else { return };
+            ed.error(if local { why } else { format!("{machine}: {why}") });
+            if let Some(id) = crate::remote::chat_buffer(ed, &machine, &chat) {
+                ed.with_buffer_as::<ChatBuffer, _>(id, |c, ed| {
+                    if c.node.state.model.as_deref() == Some(spec.as_str()) {
+                        c.node.state.model = prev;
+                        c.dirty = true;
+                        c.publish(ed, id);
+                    }
+                });
+            }
+        });
         self.dirty = true;
     }
 
