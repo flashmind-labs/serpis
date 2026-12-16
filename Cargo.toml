@@ -3,7 +3,7 @@ members = ["crates/serpis-json", "crates/serpis-bench", "crates/serpis-ai", "cra
 resolver = "3"
 
 [workspace.package]
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 license = "MPL-2.0"
 
