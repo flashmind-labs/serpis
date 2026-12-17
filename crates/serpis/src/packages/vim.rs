@@ -70,6 +70,10 @@ struct Vim {
     last_change: Vec<KeyChord>,
     replaying: bool,
     yank_linewise: bool,
+    /// What the last d/c/x/s took when vim-delete-to-clipboard is off (text, linewise), and
+    /// the system clipboard at that moment: p puts the register while the clipboard is unchanged.
+    register: Option<(String, bool)>,
+    clipboard_at_delete: Option<String>,
     /// The column `j`/`k` aim for (vim's curswant): set by vertical motions and `$` (the line
     /// end), forgotten by anything else.
     goal: Option<usize>,
@@ -138,6 +142,7 @@ fn initial_state(ed: &Editor, major: &str) -> State {
 pub fn enable(ed: &mut Editor) {
     ed.defvar("vim-page-keys", json!("half"), "Page Up and Page Down in normal and visual state: \"half\" a page, as C-u and C-d, or a \"full\" one, as C-b and C-f.");
     ed.defvar("vim-display-lines", json!(false), "j/k move by screen rows (wrapped lines count as several) and gj/gk by whole lines, like `nnoremap j gj` and `nnoremap gj j` in vim. Operators (dj, yk) stay linewise.");
+    ed.defvar("vim-delete-to-clipboard", json!(false), "d, c, x, s and their kin (dw, dd, ciw, D, C, S, visual d/c) put what they remove on the system clipboard too, like vim with clipboard=unnamedplus. Off, they keep it in vim's own register for p and leave the clipboard alone; yanks always copy.");
     ed.defvar("vim-g-commands", json!({"w": "jump-word"}), "Commands for g-prefixed keys vim doesn't define itself, e.g. {w = \"jump-word\"} for gw.");
     VIM.with(|v| {
         *v.borrow_mut() = Some(Rc::new(RefCell::new(Vim {
@@ -146,6 +151,8 @@ pub fn enable(ed: &mut Editor) {
             last_change: Vec::new(),
             replaying: false,
             yank_linewise: false,
+            register: None,
+            clipboard_at_delete: None,
             goal: None,
             goal_x: None,
             kept_goal: false,
@@ -639,6 +646,7 @@ fn apply_operator(ed: &mut Editor, vm: &mut Vim, op: char, a: Pos, b: Pos, kind:
             let t = if linewise && !text.ends_with('\n') { format!("{text}\n") } else { text };
             ed.copy_to_clipboard(&t);
             vm.yank_linewise = linewise;
+            vm.register = None;
             ed.notify_yank(start, end, linewise);
             ed.with_surface(|s, _| {
                 s.set_anchor(None);
@@ -666,8 +674,14 @@ fn apply_operator(ed: &mut Editor, vm: &mut Vim, op: char, a: Pos, b: Pos, kind:
                 crate::commands::kill(ed, start, end, false).unwrap_or(text)
             };
             let t = if linewise && !killed.ends_with('\n') { format!("{killed}\n") } else { killed };
-            ed.copy_to_clipboard(&t);
-            vm.yank_linewise = linewise;
+            if ed.var_bool("vim-delete-to-clipboard") {
+                ed.copy_to_clipboard(&t);
+                vm.yank_linewise = linewise;
+                vm.register = None;
+            } else {
+                vm.clipboard_at_delete = crate::clipboard::get();
+                vm.register = Some((t, linewise));
+            }
             if op == 'c' {
                 enter_insert(ed, None);
             } else if linewise {
@@ -723,10 +737,21 @@ fn apply_operator(ed: &mut Editor, vm: &mut Vim, op: char, a: Pos, b: Pos, kind:
     }
 }
 
-fn paste(ed: &mut Editor, vm: &Vim, after: bool, count: usize) -> bool {
-    let Some(text) = ed.clipboard_text() else { return false };
+/// What p puts (text, linewise): the register holds the latest delete unless something was
+/// copied since.
+fn put_text(ed: &Editor, vm: &Vim) -> Option<(String, bool)> {
+    match &vm.register {
+        Some((t, l)) if crate::clipboard::get() == vm.clipboard_at_delete => Some((t.clone(), *l)),
+        _ => ed.clipboard_text().map(|t| {
+            let l = vm.yank_linewise || t.ends_with('\n');
+            (t, l)
+        }),
+    }
+}
+
+fn paste(ed: &mut Editor, put: Option<(String, bool)>, after: bool, count: usize) -> bool {
+    let Some((text, linewise)) = put else { return false };
     let id = ed.current_buffer();
-    let linewise = vm.yank_linewise || text.ends_with('\n');
     let multiline = ed
         .with_surface(|s, _| {
             let l = s.cursor().line;
@@ -1049,8 +1074,10 @@ fn handle(ed: &mut Editor, vm: &mut Vim, st: State, chord: &KeyChord) -> Step {
             }
             'p' | 'P' => {
                 if let Some((a, b)) = sel {
+                    // Read it first: the delete replaces it with the selection.
+                    let put = put_text(ed, vm);
                     apply_operator(ed, vm, 'd', a, b, kind);
-                    paste(ed, vm, false, 1);
+                    paste(ed, put, false, 1);
                     set_state(ed, id, State::Normal);
                 }
                 return Step::Done { change: true };
@@ -1178,7 +1205,7 @@ fn handle(ed: &mut Editor, vm: &mut Vim, st: State, chord: &KeyChord) -> Step {
                 _ => false,
             }
         }
-        'p' | 'P' => paste(ed, vm, c == 'p', count),
+        'p' | 'P' => paste(ed, put_text(ed, vm), c == 'p', count),
         'u' => {
             for _ in 0..count {
                 ed.with_surface(|s, _| s.undo());

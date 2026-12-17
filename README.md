@@ -201,6 +201,10 @@ Claude Code's prompt. zsh gets OSC 133 prompt marks automatically; other shells 
 `terminal-prompt-regexp`. `<leader>` (`leader-key`, default `SPC`) starts vim normal-state
 bindings and `C-w` is the window prefix. Page Up and Page Down scroll half a page in normal and
 visual state, as `C-u` and `C-d` do (`vim-page-keys` = `"full"`: a page, as `C-b` and `C-f`).
+Yanks copy to the system clipboard. Deletes and changes (`dw`, `dd`, `ciw`, `x`, `D`, ...) leave
+it alone: what they remove stays in vim's own register for `p`, until something new is copied.
+`vim-delete-to-clipboard` = `true` puts it on the clipboard too, like vim's
+`clipboard=unnamedplus`.
 
 In terminals `C-c` is a prefix, as in Emacs: `C-c C-c` sends a real Ctrl-C, and a `C-c` followed by
 an unbound key goes to the program as both keys (`prefix-passthrough-modes`,
