@@ -696,6 +696,22 @@ fn draw_window(ui: &mut egui::Ui, ed: &mut Editor, w: WindowId, rect: Rect) {
     draw_flashes(ui, ed, id, body);
 }
 
+/// The screen rectangles covering `start..end` (end exclusive) of a surface, as a selection is
+/// painted: each wrapped row its own part, to the character; lines off screen have none.
+pub fn region_rects(s: &dyn crate::text::TextSurface, start: crate::text::Pos, end: crate::text::Pos) -> Vec<Rect> {
+    let vis = s.visible_lines();
+    let mut out = Vec::new();
+    for l in start.line.max(vis.start)..=end.line.min(vis.end.saturating_sub(1)) {
+        let s_col = if l == start.line { start.col } else { 0 };
+        let e_col = if l == end.line { end.col } else { s.line_len(l) };
+        if l == end.line && e_col == 0 && l > start.line {
+            continue; // exclusive end at a line start
+        }
+        out.extend(s.range_rects(l, s_col, e_col.max(s_col + 1)));
+    }
+    out
+}
+
 /// Paint fading highlights for `id` on top of its window.
 fn draw_flashes(ui: &mut egui::Ui, ed: &mut Editor, id: crate::BufferId, clip: Rect) {
     ed.flashes.retain(|f| f.born.elapsed() < f.duration);
@@ -709,23 +725,12 @@ fn draw_flashes(ui: &mut egui::Ui, ed: &mut Editor, id: crate::BufferId, clip: R
             let mut out = Vec::new();
             let Some(s) = b.surface() else { return out };
             s.undo_boundary();
-            let vis = s.visible_lines();
             for f in &flashes {
                 // Fade out over the second half of the duration.
                 let t = f.born.elapsed().as_secs_f32() / f.duration.as_secs_f32();
                 let alpha = if t < 0.5 { 1.0 } else { (1.0 - t) * 2.0 };
                 let color = f.color.gamma_multiply(alpha.clamp(0.0, 1.0));
-                let first = f.start.line.max(vis.start);
-                let last = f.end.line.min(vis.end.saturating_sub(1));
-                for l in first..=last {
-                    let s_col = if l == f.start.line { f.start.col } else { 0 };
-                    let e_col = if l == f.end.line { f.end.col } else { s.line_len(l) };
-                    if l == f.end.line && e_col == 0 && l > f.start.line {
-                        continue; // exclusive end at a line start
-                    }
-                    // As a selection is painted: each wrapped row its own part, to the character.
-                    out.extend(s.range_rects(l, s_col, e_col.max(s_col + 1)).into_iter().map(|r| (r, color)));
-                }
+                out.extend(region_rects(s, f.start, f.end).into_iter().map(|r| (r, color)));
             }
             out
         })

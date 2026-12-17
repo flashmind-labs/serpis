@@ -736,6 +736,9 @@ pub fn install(ed: &mut Editor) {
     });
     ed.define_command("kill-region", "Cut the selection.", o, |ed, _| {
         set_mark_active(false);
+        if crate::packages::vim::visual_operator(ed, 'd') {
+            return Ok(());
+        }
         if let Some(Some((a, b))) = ed.with_surface(|s, _| s.selection()) {
             kill(ed, a, b, true);
         }
@@ -743,6 +746,10 @@ pub fn install(ed: &mut Editor) {
     });
     ed.define_command("copy-region-as-kill", "Copy the selection.", o, |ed, _| {
         set_mark_active(false);
+        if crate::packages::vim::visual_operator(ed, 'y') {
+            ed.message("Copied");
+            return Ok(());
+        }
         let t = ed.with_surface(|s, _| {
             let t = s.selection().map(|(a, b)| (s.text_range(a, b), a, b));
             s.set_anchor(None);
@@ -1507,6 +1514,10 @@ pub fn install(ed: &mut Editor) {
         }
     });
     ed.define_command("terminal-copy", "Copy the copy-mode selection.", o, |ed, _| {
+        if crate::packages::vim::visual_operator(ed, 'y') {
+            ed.message("Copied");
+            return Ok(());
+        }
         let t = with_terminal(ed, |t, _| t.selection().map(|(a, b)| (t.text_range(a, b), a, b)))?;
         if let Some((t, a, b)) = t {
             ed.copy_to_clipboard(&t);

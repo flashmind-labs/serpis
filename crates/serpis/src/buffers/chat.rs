@@ -5159,6 +5159,11 @@ impl Buffer for ChatBuffer {
         });
         self.hovered_link = resp.hovered_link.clone();
         let clicked_image = resp.clicked_line.filter(|_| resp.clicked && resp.link.is_none()).and_then(|l| self.image_at(l, ui.ctx().input(|i| i.pointer.interact_pos())?));
+        // Selecting with the mouse focuses the transcript, as a click does: what is copied is
+        // what was just selected, not the composer's selection.
+        if resp.drag_started {
+            self.focus = Focus::Transcript;
+        }
         if let Some(image) = clicked_image {
             self.zoomed = Some(image);
         } else if resp.clicked {
@@ -5419,7 +5424,7 @@ impl Buffer for ChatBuffer {
             show_cursor: p_focus && !block,
             selection,
         });
-        if presp.clicked {
+        if presp.clicked || presp.drag_started {
             self.focus = Focus::Prompt;
         }
         if empty {

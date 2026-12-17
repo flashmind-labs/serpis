@@ -887,6 +887,8 @@ pub struct ViewResponse {
     /// A line was clicked (single click, no drag).
     pub clicked_line: Option<usize>,
     pub clicked: bool,
+    /// A drag over the text began this frame (a mouse selection).
+    pub drag_started: bool,
     /// The user scrolled up away from the tail.
     pub scrolled: bool,
     /// A link was clicked: what it points at.
@@ -1489,6 +1491,7 @@ impl DocView {
 
         // Mouse placement and drag selection.
         if let Some(pt) = response.interact_pointer_pos() {
+            resp.drag_started |= response.drag_started();
             if response.drag_started() || response.clicked() {
                 // A drag starts where the button went down, not where it was noticed (a few
                 // points on, or more for a quick one).

@@ -575,7 +575,10 @@ pub(crate) fn api(lua: &Lua) -> mlua::Result<Table> {
         let c = e.with_surface(|s, _| s.cursor());
         (c.map(|c| c.line + 1), c.map(|c| c.col + 1))
     }))?)?;
-    buf.set("region", lua.create_function(|_, ()| ed(|e| e.with_surface(|s, _| s.selection().map(|(a, b)| s.text_range(a, b))).flatten()))?)?;
+    buf.set("region", lua.create_function(|_, ()| ed(|e| {
+        let sel = crate::packages::vim::selection(e)?;
+        e.with_surface(|s, _| s.text_range(sel.0, sel.1))
+    }))?)?;
     buf.set("set_cursor", lua.create_function(|_, (line, col): (usize, usize)| ed(|e| {
         e.with_surface(|s, _| s.set_cursor(crate::text::Pos::new(line.saturating_sub(1), col.saturating_sub(1))));
     }))?)?;
@@ -1833,7 +1836,10 @@ pub(crate) fn api(lua: &Lua) -> mlua::Result<Table> {
     })?)?;
     // The focused buffer's selection as text (what copying takes), or nil.
     debug.set("selection", lua.create_function(|_, ()| {
-        ed(|e| e.with_surface(|s, _| s.selection().map(|(a, b)| s.text_range(a, b))).flatten())
+        ed(|e| {
+            let sel = crate::packages::vim::selection(e)?;
+            e.with_surface(|s, _| s.text_range(sel.0, sel.1))
+        })
     })?)?;
     // Files dropped on the window at (x, y), as from Finder: debug.drop_files({paths}, x?, y?).
     debug.set("drop_files", lua.create_function(|_, (paths, x, y): (Vec<String>, Option<f32>, Option<f32>)| {
@@ -1844,6 +1850,39 @@ pub(crate) fn api(lua: &Lua) -> mlua::Result<Table> {
     debug.set("paste_image", lua.create_function(|_, path: String| {
         let png = std::fs::read(crate::expand_home(&path)).map_err(|e| mlua::Error::runtime(e.to_string()))?;
         ed(|e| e.paste_image(&png))
+    })?)?;
+    // Cmd-C / Cmd-X as the platform delivers them on macOS: egui-winit turns the key press into
+    // a Copy (Cut) event, never a key event.
+    debug.set("copy", lua.create_function(|_, cut: Option<bool>| ed(|e| {
+        e.injected_events.push(if cut == Some(true) { egui::Event::Cut } else { egui::Event::Copy });
+        e.ctx.request_repaint();
+    }))?)?;
+    // The test clipboard's text (UI tests never touch the system one), nil when empty.
+    debug.set("clipboard", lua.create_function(|_, ()| Ok(crate::clipboard::get()))?)?;
+    // Yank flashes showing in the focused buffer: {start = {line, col}, end = {line, col}
+    // (1-based, end exclusive), rects = {{x, y, w, h}}} where they paint.
+    debug.set("flashes", lua.create_function(|lua, ()| {
+        let v = ed(|e| {
+            let id = e.current_buffer();
+            let flashes: Vec<_> = e.flashes.iter().filter(|f| f.buffer == id && f.born.elapsed() < f.duration).map(|f| (f.start, f.end)).collect();
+            e.with_surface(|s, _| {
+                flashes
+                    .iter()
+                    .map(|(a, b)| {
+                        let rects: Vec<_> = crate::ui::region_rects(s, *a, *b).iter().map(|r| json!({"x": r.min.x, "y": r.min.y, "w": r.width(), "h": r.height()})).collect();
+                        json!({"start": [a.line + 1, a.col + 1], "end": [b.line + 1, b.col + 1], "rects": rects})
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+        })?;
+        lua_of(lua, &json!(v))
+    })?)?;
+    // The focused buffer's selection as {start = {line, col}, end = {line, col}} (1-based, end
+    // exclusive, what copying takes), or nil.
+    debug.set("selection_range", lua.create_function(|lua, ()| {
+        let v = ed(crate::packages::vim::selection)?;
+        lua_of(lua, &v.map(|(a, b)| json!({"start": [a.line + 1, a.col + 1], "end": [b.line + 1, b.col + 1]})).unwrap_or(Value::Null))
     })?)?;
     // What serpis copied last (the newest of its kill ring), nil before anything is.
     debug.set("copied", lua.create_function(|_, ()| ed(|e| e.kill_ring.last().cloned()))?)?;

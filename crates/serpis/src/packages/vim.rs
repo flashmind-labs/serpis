@@ -104,6 +104,42 @@ pub fn selection_kind(ed: &Editor, id: BufferId) -> crate::text::SelectionKind {
     }
 }
 
+/// The focused buffer's selection as it is painted, end exclusive: in visual state the
+/// cursor's character too, in visual-line state whole lines; otherwise the surface's own.
+pub fn selection(ed: &mut Editor) -> Option<(Pos, Pos)> {
+    let st = state_of(ed, ed.current_buffer());
+    ed.with_surface(|s, _| {
+        let (a, b) = match st {
+            Some(State::Visual | State::VisualLine) => ordered(s.anchor()?, s.cursor()),
+            _ => return s.selection(),
+        };
+        Some(if st == Some(State::VisualLine) {
+            (Pos::new(a.line, 0), motion::line_end(s, b.line))
+        } else {
+            (a, motion::next_pos(s, b).unwrap_or(Pos::new(b.line, b.col + 1)))
+        })
+    })
+    .flatten()
+}
+
+/// Copy (`y`) or cut (`d`) a visual selection as vim's own keys do, back to normal state:
+/// Cmd-C and Cmd-X in visual state; a cut always reaches the clipboard (whatever
+/// vim-delete-to-clipboard says: Cmd-X asks for it). False when not in visual state.
+pub fn visual_operator(ed: &mut Editor, op: char) -> bool {
+    let id = ed.current_buffer();
+    let Some(st @ (State::Visual | State::VisualLine)) = state_of(ed, id) else { return false };
+    let Some(v) = vim() else { return false };
+    let Ok(mut vm) = v.try_borrow_mut() else { return false };
+    let Some((a, b)) = ed.with_surface(|s, _| s.anchor().map(|a| (a, s.cursor()))).flatten() else { return false };
+    apply_operator(ed, &mut vm, op, a, b, if st == State::VisualLine { Kind::Line } else { Kind::Inclusive });
+    if let Some((t, linewise)) = vm.register.take().filter(|_| op == 'd') {
+        ed.copy_to_clipboard(&t);
+        vm.yank_linewise = linewise;
+    }
+    set_state(ed, id, State::Normal);
+    true
+}
+
 pub fn set_state(ed: &mut Editor, id: BufferId, st: State) {
     let Some(meta) = ed.meta_mut(id) else { return };
     meta.minor_modes.retain(|m| !STATES.contains(&m.as_str()));
