@@ -1857,8 +1857,14 @@ pub(crate) fn api(lua: &Lua) -> mlua::Result<Table> {
         e.injected_events.push(if cut == Some(true) { egui::Event::Cut } else { egui::Event::Copy });
         e.ctx.request_repaint();
     }))?)?;
-    // The test clipboard's text (UI tests never touch the system one), nil when empty.
-    debug.set("clipboard", lua.create_function(|_, ()| Ok(crate::clipboard::get()))?)?;
+    // The test clipboard's text (UI tests never touch the system one), nil when empty; with
+    // `text`, set it first, as another app copying does.
+    debug.set("clipboard", lua.create_function(|_, text: Option<String>| {
+        if let Some(t) = text {
+            crate::clipboard::set(&t);
+        }
+        Ok(crate::clipboard::get())
+    })?)?;
     // Yank flashes showing in the focused buffer: {start = {line, col}, end = {line, col}
     // (1-based, end exclusive), rects = {{x, y, w, h}}} where they paint.
     debug.set("flashes", lua.create_function(|lua, ()| {

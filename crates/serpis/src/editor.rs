@@ -244,6 +244,9 @@ pub struct Editor {
     main_tx: mpsc::Sender<MainTask>,
     main_rx: mpsc::Receiver<MainTask>,
     pub kill_ring: Vec<String>,
+    /// The last word or line kill kept off the clipboard (kill-to-clipboard off), and the
+    /// clipboard at that moment: yank-last-kill puts it while the clipboard is unchanged.
+    last_kill: Option<(String, Option<String>)>,
     pub registry: serpis_ai::Registry,
     pub overlays: Vec<Overlay>,
     pub quit_requested: bool,
@@ -372,6 +375,7 @@ impl Editor {
             main_tx,
             main_rx,
             kill_ring: Vec::new(),
+            last_kill: None,
             registry: serpis_ai::Registry::new(serpis_ai::Paths::default_paths()),
             overlays: Vec::new(),
             quit_requested: false,
@@ -1214,7 +1218,23 @@ impl Editor {
         self.run_hook("text-yanked", &payload);
     }
 
+    /// Keep what a word or line kill removed: for yank-last-kill only, or on the clipboard
+    /// too with kill-to-clipboard.
+    pub fn save_kill(&mut self, text: String) {
+        if self.var_bool("kill-to-clipboard") {
+            self.copy_to_clipboard(&text);
+        } else {
+            self.last_kill = Some((text, crate::clipboard::get()));
+        }
+    }
+
+    /// The last kill kept off the clipboard, unless something was copied since.
+    pub fn last_kill(&self) -> Option<String> {
+        self.last_kill.as_ref().filter(|(_, clip)| *clip == crate::clipboard::get()).map(|(t, _)| t.clone())
+    }
+
     pub fn copy_to_clipboard(&mut self, text: &str) {
+        self.last_kill = None;
         self.kill_ring.push(text.to_string());
         if self.kill_ring.len() > 60 {
             self.kill_ring.remove(0);

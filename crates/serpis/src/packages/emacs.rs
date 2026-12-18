@@ -69,7 +69,7 @@ pub fn install(ed: &mut Editor) {
             ("C-@", "set-mark-command"),
             ("C-w", "kill-region"),
             ("M-w", "copy-region-as-kill"),
-            ("C-y", "yank"),
+            ("C-y", "yank-last-kill"),
             ("C-/", "undo"),
             ("C-_", "undo"),
             ("C-x u", "undo"),
@@ -87,6 +87,6 @@ pub fn install(ed: &mut Editor) {
     ed.bind("chat", "C-j", "chat-newline", o);
     ed.bind("chat", "M-p", "chat-history-previous", o);
     ed.bind("chat", "M-n", "chat-history-next", o);
-    ed.bind("terminal", "C-y", "yank", o);
+    ed.bind("terminal", "C-y", "yank-last-kill", o);
     ed.bind("terminal", "M-w", "terminal-copy", o);
 }

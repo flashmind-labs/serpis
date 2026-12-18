@@ -206,6 +206,11 @@ it alone: what they remove stays in vim's own register for `p`, until something 
 `vim-delete-to-clipboard` = `true` puts it on the clipboard too, like vim's
 `clipboard=unnamedplus`.
 
+In every scheme, word and line kills (Opt-Backspace, `C-w` in vim insert state, `M-d`, `C-k`) leave
+the clipboard alone too. In the emacs scheme `C-y` (`yank-last-kill`) puts the last one back, or the
+clipboard if something was copied since; Cmd-V always pastes the clipboard. `kill-to-clipboard` =
+`true` copies kills as well. Cuts (Cmd-X, `kill-region`) always copy.
+
 In terminals `C-c` is a prefix, as in Emacs: `C-c C-c` sends a real Ctrl-C, and a `C-c` followed by
 an unbound key goes to the program as both keys (`prefix-passthrough-modes`,
 `prefix-passthrough-timeout`). In vim insert state `ESC` follows `terminal-escape`: `"auto"` sends

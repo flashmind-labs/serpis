@@ -66,8 +66,8 @@ fn repeat(n: usize, mut p: Pos, f: impl Fn(Pos) -> Pos) -> Pos {
     p
 }
 
-/// Delete `from..to` on the focused surface, saving the text to the kill ring.
-/// Delete `from..to` and return the text actually removed (surfaces may clamp the range).
+/// Delete `from..to` on the focused surface, copying the text to the clipboard with `save`.
+/// Returns the text actually removed (surfaces may clamp the range).
 pub fn kill(ed: &mut Editor, from: Pos, to: Pos, save: bool) -> Option<String> {
     let text = ed
         .with_surface(|s, _| {
@@ -85,6 +85,13 @@ pub fn kill(ed: &mut Editor, from: Pos, to: Pos, save: bool) -> Option<String> {
         ed.copy_to_clipboard(t);
     }
     text
+}
+
+/// A word or line kill: what it removes is for yank-last-kill (see kill-to-clipboard).
+fn kill_text(ed: &mut Editor, from: Pos, to: Pos) {
+    if let Some(t) = kill(ed, from, to, false).filter(|t| !t.is_empty()) {
+        ed.save_kill(t);
+    }
 }
 
 pub fn current_chat(ed: &mut Editor) -> Option<BufferId> {
@@ -707,21 +714,21 @@ pub fn install(ed: &mut Editor) {
             if c == end { motion::next_pos(s, c).map(|n| (c, n)) } else { Some((c, end)) }
         });
         if let Some(Some((a, b))) = r {
-            kill(ed, a, b, true);
+            kill_text(ed, a, b);
         }
         Ok(())
     });
     ed.define_command("kill-word", "Kill to the end of the word.", o, |ed, a| {
         let n = a.count();
         if let Some((a, b)) = ed.with_surface(|s, _| (s.cursor(), repeat(n, s.cursor(), |p| motion::emacs_forward_word(s, p)))) {
-            kill(ed, a, b, true);
+            kill_text(ed, a, b);
         }
         Ok(())
     });
     ed.define_command("backward-kill-word", "Kill back to the start of the word.", o, |ed, a| {
         let n = a.count();
         if let Some((a, b)) = ed.with_surface(|s, _| (repeat(n, s.cursor(), |p| motion::emacs_backward_word(s, p)), s.cursor())) {
-            kill(ed, a, b, true);
+            kill_text(ed, a, b);
         }
         Ok(())
     });
@@ -774,6 +781,15 @@ pub fn install(ed: &mut Editor) {
             ed.handle_paste(&t);
         }
         Ok(())
+    });
+    ed.define_command("yank-last-kill", "Paste the last word or line kill, or the clipboard if something was copied since.", o, |ed, a| {
+        match ed.last_kill() {
+            Some(t) => {
+                ed.handle_paste(&t);
+                Ok(())
+            }
+            None => ed.run_command("yank", a),
+        }
     });
     ed.define_command("undo", "Undo.", o, |ed, _| {
         ed.with_surface(|s, _| s.undo());
