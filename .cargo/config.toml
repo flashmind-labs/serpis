@@ -1,6 +1,8 @@
 # Host, libserpis and Rust plugins must share one std (and one copy of every crate
-# serpis re-exports), so everything links std dynamically.
-[build]
+# serpis re-exports), so everything links std dynamically. Under an every-platform target rather
+# than [build]: cargo can't merge this list with a [build] rustflags string in ~/.cargo/config.toml.
+# (Target flags replace [build] ones, so those don't apply here; the RUSTFLAGS variable still wins.)
+[target.'cfg(all())']
 rustflags = ["-C", "prefer-dynamic"]
 
 # libghostty (the terminal emulator) is built fully optimized in every profile: its Debug mode
